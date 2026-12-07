@@ -66,6 +66,8 @@ struct ClientState {
 struct SessionState {
     base_id: String,
     keys: crypto::SessionKeys,
+    /// Per-WebSocket connection subkeys derived via HKDF-SHA384(`ws_salt`, `master_secret`).
+    ws_keys: Option<crypto::WsSubkeys>,
     /// Monotonic counter for TLS 1.3-style nonce construction.
     /// In Wasm thread_local, Cell is safe.
     counter: Cell<u64>,
@@ -175,6 +177,33 @@ pub fn openhttpa_unseal(base_id: &str, ciphertext_hex: &str) -> Result<String, J
     })
 }
 
+/// Initialize a fresh per-WebSocket subkey set using a random 16-byte CSPRNG salt.
+///
+/// Resets WebSocket frame counters and returns the 32-char hex salt to send as
+/// `ws-salt` (query parameter) or `Attest-WS-Salt` (header) during upgrade.
+#[wasm_bindgen]
+pub fn openhttpa_ws_init(base_id: &str) -> Result<String, JsValue> {
+    SESSION.with(|s_ref| {
+        let mut s_opt = s_ref.borrow_mut();
+        let s = s_opt
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
+
+        if s.base_id != base_id {
+            return Err(JsValue::from_str("base_id mismatch"));
+        }
+
+        let mut ws_salt = [0u8; 16];
+        getrandom::fill(&mut ws_salt)
+            .map_err(|e| JsValue::from_str(&format!("CSPRNG failed: {e}")))?;
+
+        s.ws_keys = Some(crypto::derive_ws_subkeys(&s.keys.master_secret, &ws_salt));
+        s.ws_client_counter.set(1);
+        s.ws_server_counter.set(0);
+        Ok(hex::encode(ws_salt))
+    })
+}
+
 #[wasm_bindgen]
 pub fn openhttpa_seal_ws(base_id: &str, plaintext: &str) -> Result<Vec<u8>, JsValue> {
     SESSION.with(|s_ref| {
@@ -199,9 +228,15 @@ pub fn openhttpa_seal_ws(base_id: &str, plaintext: &str) -> Result<Vec<u8>, JsVa
         }
         s.ws_client_counter.set(count + 1);
 
-        // 2. Build nonce: IV XOR counter.
+        // 2. Build nonce: IV XOR counter (using per-WS subkey if initialized).
+        let (ws_cwk, ws_cwiv) = s
+            .ws_keys
+            .as_ref()
+            .map_or((&s.keys.client_write_key, &s.keys.client_write_iv), |wk| {
+                (&wk.client_write_key, &wk.client_write_iv)
+            });
         let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(&s.keys.client_write_iv);
+        nonce_bytes.copy_from_slice(ws_cwiv);
         let count_bytes = count.to_be_bytes();
         for (i, b) in count_bytes.iter().enumerate() {
             nonce_bytes[4 + i] ^= b;
@@ -213,7 +248,7 @@ pub fn openhttpa_seal_ws(base_id: &str, plaintext: &str) -> Result<Vec<u8>, JsVa
         data.push(0x00); // MSG_TEXT
         data.extend_from_slice(plaintext.as_bytes());
 
-        let cipher = Aes256Gcm::new_from_slice(&s.keys.client_write_key)
+        let cipher = Aes256Gcm::new_from_slice(ws_cwk)
             .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
 
         let ciphertext = cipher
@@ -256,8 +291,14 @@ pub fn openhttpa_seal_ws_binary(base_id: &str, plaintext: &[u8]) -> Result<Vec<u
         }
         s.ws_client_counter.set(count + 1);
 
+        let (ws_cwk, ws_cwiv) = s
+            .ws_keys
+            .as_ref()
+            .map_or((&s.keys.client_write_key, &s.keys.client_write_iv), |wk| {
+                (&wk.client_write_key, &wk.client_write_iv)
+            });
         let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(&s.keys.client_write_iv);
+        nonce_bytes.copy_from_slice(ws_cwiv);
         let count_bytes = count.to_be_bytes();
         for (i, b) in count_bytes.iter().enumerate() {
             nonce_bytes[4 + i] ^= b;
@@ -269,7 +310,7 @@ pub fn openhttpa_seal_ws_binary(base_id: &str, plaintext: &[u8]) -> Result<Vec<u
         data.push(0x01); // MSG_BINARY
         data.extend_from_slice(plaintext);
 
-        let cipher = Aes256Gcm::new_from_slice(&s.keys.client_write_key)
+        let cipher = Aes256Gcm::new_from_slice(ws_cwk)
             .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
 
         let ciphertext = cipher
@@ -312,10 +353,17 @@ pub fn openhttpa_unseal_ws(base_id: &str, frame: &[u8]) -> Result<String, JsValu
 
         let (nonce_bytes, ciphertext) = frame.split_at(12);
 
+        let (ws_swk, ws_swiv) = s
+            .ws_keys
+            .as_ref()
+            .map_or((&s.keys.server_write_key, &s.keys.server_write_iv), |wk| {
+                (&wk.server_write_key, &wk.server_write_iv)
+            });
+
         // Anti-replay: Extract counter from nonce and verify it is > ws_server_counter
         let mut counter_bytes = [0u8; 8];
         for i in 0..8 {
-            counter_bytes[i] = nonce_bytes[4 + i] ^ s.keys.server_write_iv[4 + i];
+            counter_bytes[i] = nonce_bytes[4 + i] ^ ws_swiv[4 + i];
         }
         let received_counter = u64::from_be_bytes(counter_bytes);
         if received_counter <= s.ws_server_counter.get() {
@@ -328,7 +376,7 @@ pub fn openhttpa_unseal_ws(base_id: &str, frame: &[u8]) -> Result<String, JsValu
         s.ws_server_counter.set(received_counter);
 
         let nonce = GcmNonce::from_slice(nonce_bytes);
-        let cipher = Aes256Gcm::new_from_slice(&s.keys.server_write_key)
+        let cipher = Aes256Gcm::new_from_slice(ws_swk)
             .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
 
         let plaintext = cipher
@@ -536,6 +584,7 @@ pub fn openhttpa_derive_session(server_json: &str) -> Result<String, JsValue> {
         *s.borrow_mut() = Some(SessionState {
             base_id: resp.base_id,
             keys: session_keys,
+            ws_keys: None,
             counter: Cell::new(1),
             server_counter: Cell::new(1),
             ws_client_counter: Cell::new(1),

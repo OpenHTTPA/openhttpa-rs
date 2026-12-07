@@ -281,7 +281,16 @@ pub async fn attested_ws_upgrade<H: AttestWsHandler>(
     };
 
     // 3. Derive unique per-WebSocket AEAD subkeys via HKDF-SHA384.
-    let subkeys = match derive_ws_subkeys(&session, &atb_id) {
+    //    If the peer supplied a valid 16-byte hex `Attest-WS-Salt` header (e.g.
+    //    browser WebSocket clients that cannot read custom 101 response headers),
+    //    bind to it; otherwise generate a fresh 16-byte CSPRNG salt.
+    let client_salt: Option<[u8; 16]> = headers
+        .get("attest-ws-salt")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| hex::decode(s.trim()).ok())
+        .and_then(|b| <[u8; 16]>::try_from(b).ok());
+
+    let subkeys = match derive_ws_subkeys(&session, &atb_id, client_salt) {
         Ok(v) => v,
         Err(err) => return err.into_response(),
     };
@@ -331,19 +340,25 @@ struct WsSubkeys {
 fn derive_ws_subkeys(
     session: &openhttpa_core::session::AttestSession,
     atb_id: &AtbId,
+    client_salt: Option<[u8; 16]>,
 ) -> Result<WsSubkeys, (StatusCode, &'static str)> {
-    let mut ws_salt = [0u8; 16];
-    if openhttpa_crypto::rand::SecureRandom::fill(
-        &openhttpa_crypto::rand::SystemRandom::new(),
-        &mut ws_salt,
-    )
-    .is_err()
-    {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "CSPRNG failure while deriving WebSocket subkeys",
-        ));
-    }
+    let ws_salt = if let Some(salt) = client_salt {
+        salt
+    } else {
+        let mut generated = [0u8; 16];
+        if openhttpa_crypto::rand::SecureRandom::fill(
+            &openhttpa_crypto::rand::SystemRandom::new(),
+            &mut generated,
+        )
+        .is_err()
+        {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CSPRNG failure while deriving WebSocket subkeys",
+            ));
+        }
+        generated
+    };
     let ws_salt_hex = hex::encode(ws_salt);
     let algorithm = cipher_suite_to_aead(session.state().cipher_suite);
 

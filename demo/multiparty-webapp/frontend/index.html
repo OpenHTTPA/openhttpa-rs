@@ -64,7 +64,7 @@
           <strong>hardware-rooted trust</strong> &#8212; for confidential multi-party applications.
         </p>
         <div class="badge-row">
-          <span class="badge b-pq">&#x1F510; Post-Quantum ML-KEM-768</span>
+          <span class="badge b-pq">&#x1F510; FIPS 203 ML-KEM-768 &amp; FIPS 204 ML-DSA-65</span>
           <span class="badge b-tee">
             <svg
               viewBox="0 0 24 24"
@@ -81,9 +81,18 @@
             </svg>
             TEE-Attested Sessions
           </span>
-          <span class="badge b-l7">&#x1F4E6; Message-Level Encryption</span>
-          <span class="badge b-mpc">&#x1F91D; MPC-Ready</span>
-          <span class="badge b-sfv">&#x1F4CB; RFC 8941 Wire Format</span>
+          <span class="badge b-l7">&#x1F4E6; L7 Semantic Binding (AHL)</span>
+          <span class="badge b-mpc">&#x1F91D; MPC &amp; Agentic AI Ready</span>
+          <span class="badge b-sfv">&#x1F4CB; RFC 9651 Wire Format</span>
+        </div>
+
+        <div class="ecosystem-callout" id="ecosystem-adoption">
+          <span class="eco-pill">PRODUCTION ADOPTION</span>
+          <span class="eco-text">
+            Integrated in production by
+            <a href="https://xaitee.com" target="_blank" rel="noopener noreferrer">Xaitee</a>
+            for hardware-attested, post-quantum confidential computing and zero-trust AI infrastructure.
+          </span>
         </div>
 
         <div class="rev" id="cmp-wrap">
@@ -568,7 +577,7 @@
         <h2>Header Wire Format</h2>
         <p class="sintro">
           All <code>Attest-*</code> headers conform to
-          <strong>RFC 8941 Structured Field Values</strong>. Binary payloads use the SFV
+          <strong>RFC 9651 Structured Field Values</strong> (obsoleting RFC 8941). Binary payloads use the SFV
           <em>Byte Sequence</em> type: base64url (no padding) wrapped in <code>:</code> delimiters.
           Select a tab to explore each protocol phase.
         </p>
@@ -588,7 +597,7 @@
                 <td class="std">Binary blobs (keys, nonces, quotes)</td>
                 <td class="stk">Item &#8211; Byte Sequence</td>
                 <td class="ste">:aGVsbG8=:</td>
-                <td class="std">base64url, no padding, colon-delimited per RFC 8941 &#167;4.1.8</td>
+                <td class="std">base64url, no padding, colon-delimited per RFC 9651 &#167;4.1.8</td>
               </tr>
               <tr>
                 <td class="std">Cipher suite / version lists</td>
@@ -1048,9 +1057,7 @@
                   "
                 ></div>
               </div>
-              <div
-                style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 1.2rem"
-              >
+              <div class="swarm-stats-grid">
                 <div
                   style="
                     background: var(--codebg);
@@ -1138,7 +1145,7 @@
           foundation for the protocol.
         </p>
 
-        <div class="demo-grid" style="grid-template-columns: 1.2fr 1fr 1fr">
+        <div class="demo-grid demo-grid-standards">
           <!-- IETF Section -->
           <div class="dcard" style="border-top: 3px solid var(--accent)">
             <div
@@ -1152,14 +1159,15 @@
             >
               IETF Submission
             </div>
-            <h3 style="margin-bottom: 0.8rem">Internet-Draft (Protocol Wire)</h3>
+            <h3 style="margin-bottom: 0.8rem">Internet-Draft (draft-02)</h3>
             <p style="font-size: 0.78rem; color: var(--muted); margin-bottom: 1.2rem">
-              The authoritative specification for the OpenHTTPA wire format, SIGMA-I handshake, and
-              SFV header definitions.
+              The authoritative specification for the OpenHTTPA wire format, SIGMA-I handshake,
+              FIPS 203/204 PQC profiles, and RFC 9651 SFV header definitions.
             </p>
             <a
-              href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/ietf/draft-openhttpa-protocol-00.md"
+              href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/ietf/draft-openhttpa-protocol-02.md"
               target="_blank"
+              rel="noopener noreferrer"
               class="btn-s"
               style="text-decoration: none; display: inline-block; font-size: 0.7rem"
               >Read I-D Specification</a
@@ -1182,8 +1190,9 @@
             <h3 style="margin-bottom: 0.8rem">Federal Compliance</h3>
             <div style="display: flex; flex-direction: column; gap: 0.7rem">
               <a
-                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/nist/OPENHTTPA-NIST-Technical-Report.md"
+                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/nist/OPENHTTPA-NIST-Technical-Report.md"
                 target="_blank"
+                rel="noopener noreferrer"
                 style="
                   color: var(--text);
                   text-decoration: none;
@@ -1196,8 +1205,9 @@
                 <span style="color: var(--green)">&#x2192;</span> Security Analysis Report
               </a>
               <a
-                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/nist/OPENHTTPA-NIST-SP-Security-Guidelines.md"
+                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/nist/OPENHTTPA-NIST-SP-Security-Guidelines.md"
                 target="_blank"
+                rel="noopener noreferrer"
                 style="
                   color: var(--text);
                   text-decoration: none;
@@ -1210,8 +1220,9 @@
                 <span style="color: var(--green)">&#x2192;</span> Operational SP Guidelines
               </a>
               <a
-                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/nist/OPENHTTPA-FIPS-Compliance-Capability.md"
+                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/nist/OPENHTTPA-FIPS-Compliance-Capability.md"
                 target="_blank"
+                rel="noopener noreferrer"
                 style="
                   color: var(--text);
                   text-decoration: none;
@@ -1221,13 +1232,13 @@
                   gap: 0.4rem;
                 "
               >
-                <span style="color: var(--green)">&#x2192;</span> FIPS 140-3 Roadmap
+                <span style="color: var(--green)">&#x2192;</span> FIPS 140-3 Roadmap (CMVP Pending)
               </a>
             </div>
           </div>
 
           <!-- Security Science Section -->
-          <div class="dcard" style="border-top: 3 solid var(--red)">
+          <div class="dcard" style="border-top: 3px solid var(--red)">
             <div
               style="
                 font-size: 0.6rem;
@@ -1242,8 +1253,9 @@
             <h3 style="margin-bottom: 0.8rem">Formal Assurance</h3>
             <div style="display: flex; flex-direction: column; gap: 0.7rem">
               <a
-                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/security/OPENHTTPA-Formal-Threat-Model.md"
+                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/security/OPENHTTPA-Formal-Threat-Model.md"
                 target="_blank"
+                rel="noopener noreferrer"
                 style="
                   color: var(--text);
                   text-decoration: none;
@@ -1256,7 +1268,7 @@
                 <span style="color: var(--red)">&#x2192;</span> Formal Threat Model
               </a>
               <a
-                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/security/OPENHTTPA-Formal-Verification-Report.md"
+                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/security/OPENHTTPA-Formal-Verification-Report.md"
                 target="_blank"
                 style="
                   color: var(--text);
@@ -1270,7 +1282,7 @@
                 <span style="color: var(--red)">&#x2192;</span> Verification Summary
               </a>
               <a
-                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/security/OPENHTTPA-Privacy-Impact-Assessment.md"
+                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/security/OPENHTTPA-Privacy-Impact-Assessment.md"
                 target="_blank"
                 style="
                   color: var(--text);
@@ -1303,7 +1315,7 @@
           perfect forward secrecy (PFS).
         </p>
 
-        <div class="demo-grid" style="grid-template-columns: 1fr 1fr 1fr">
+        <div class="demo-grid demo-grid-3">
           <div class="dcard" style="border-top: 3px solid var(--green)">
             <div
               style="
@@ -1343,7 +1355,7 @@
               <li><strong>Authentication:</strong> Identity is bound to the TEE.</li>
             </ul>
             <a
-              href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/formal/PROVERIF.md"
+              href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/formal/PROVERIF.md"
               target="_blank"
               style="
                 color: var(--green);
@@ -1394,7 +1406,7 @@
               <li><strong>Agreement:</strong> Strong injective agreement verified.</li>
             </ul>
             <a
-              href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/formal/TAMARIN.md"
+              href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/formal/TAMARIN.md"
               target="_blank"
               style="
                 color: var(--green);
@@ -1422,7 +1434,7 @@
             </p>
             <div style="display: flex; flex-direction: column; gap: 0.5rem; margin-top: 1rem">
               <a
-                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/formal/README.md"
+                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/formal/README.md"
                 target="_blank"
                 style="
                   color: var(--accent);
@@ -1433,7 +1445,7 @@
                 >Reproduction Guide →</a
               >
               <a
-                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/formal/DENIABILITY.md"
+                href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/formal/DENIABILITY.md"
                 target="_blank"
                 style="
                   color: var(--accent);
@@ -1480,7 +1492,7 @@
               >Audit Status: PASS</span
             >
           </div>
-          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 1rem">
+          <div class="audit-grid-3">
             <div style="font-size: 0.75rem">
               <div style="color: var(--green); font-weight: bold; margin-bottom: 0.2rem">
                 ✓ Lemma Granularity
@@ -1730,62 +1742,52 @@
       </div>
     </div>
 
-    <footer>
-      OpenHTTPA &#8212; Attestation-Enhanced HTTP &nbsp;&middot;&nbsp;
-      <a href="https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/API.md" target="_blank"
-        >Technical Specification</a
-      >
-      &nbsp;&middot;&nbsp;
-      <span id="tee-status-marker" class="footer-marker"></span> &nbsp;&middot;&nbsp;
-      <a href="https://github.com/OpenHTTPA/openhttpa-rs" target="_blank">GitHub</a>
-      &nbsp;&middot;&nbsp; Wire format per
-      <a href="https://www.rfc-editor.org/rfc/rfc8941" target="_blank" rel="noopener">RFC 8941</a>
-      Structured Fields &nbsp;&middot;&nbsp; Post-quantum: ML-KEM-768 + X25519 hybrid key exchange
-      &nbsp;&middot;&nbsp; Contact: <a href="mailto:info@openhttpa.org">info@openhttpa.org</a>
-    </footer>
-
     <script type="module">
       const CMP = [
-        ['Key Exchange', 'ECDHE only (TLS 1.3)', 'Hybrid: X25519 + ML-KEM-768 (post-quantum)'],
+        [
+          'Key Exchange',
+          'Classical ECDHE (TLS 1.3 baseline)',
+          'Hybrid: X25519 + ML-KEM-768 (NIST FIPS 203)',
+        ],
         [
           'Authentication',
-          'Certificate chain (PKI / CA)',
-          'TEE attestation quote bound to handshake transcript',
+          'X.509 PKI / CA (ECDSA P-256 exposed)',
+          'ML-DSA-65 (FIPS 204) + transcript-bound TEE quote',
         ],
         [
           'Encryption Scope',
-          'Transport-level (TLS record layer)',
-          'Message-level \u2014 AES-256-GCM per-request payload',
+          'Transport-level (terminated at edge/CDN)',
+          'Message-level \u2014 AES-256-GCM terminated inside TEE',
         ],
         [
-          'Replay Protection',
-          'TLS record sequence numbers',
-          'Attest-Binder: AEAD MAC over headers + sequence counter',
+          'L7 Semantic Binding',
+          '\u2717 None (vulnerable to proxy rerouting)',
+          '\u2713 Attested Header List (Method, Path, Query MAC-bound)',
+        ],
+        [
+          'Replay & 0-RTT Safety',
+          'TLS 1.3 0-RTT replay caveats',
+          'Atomic replay guard + unsafe methods blocked (425 Too Early)',
         ],
         [
           'Server Identity',
-          'Public-key certificate (PKIX)',
-          'TEE hardware measurement (MRENCLAVE / PCR / TD Report)',
+          'Domain certificate only (no code proof)',
+          'TEE hardware measurement (TDX / SEV-SNP / Nitro / GPU)',
         ],
         [
-          'Session Resumption',
-          'TLS 1.3 session tickets',
-          'Attest-Ticket: ATB binding + fresh attestation evidence',
+          'Silicon Root Resilience',
+          'Single CA trust chain',
+          'Composite & multi-silicon policy (>=384-bit or TDX+GPU)',
         ],
         [
           'Post-Quantum Safety',
-          '\u2717 Not supported',
-          '\u2713 ML-KEM-768 key encapsulation (NIST PQC standard)',
+          '\u2717 Classical CA signatures (P-256 distrust)',
+          '\u2713 FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 native',
         ],
         [
-          'Multi-Party Compute',
-          '\u2717 No built-in isolation model',
-          '\u2713 Isolated per-party attested sessions + MPC primitives',
-        ],
-        [
-          'Payload Confidentiality',
-          'On-the-wire only (TLS terminated)',
-          'End-to-end: survives TLS termination at proxies / LBs',
+          'Multi-Party & Agentic AI',
+          '\u2717 No built-in enclave isolation',
+          '\u2713 Mutually attested per-party & agent-mesh sessions',
         ],
       ];
 
@@ -2986,8 +2988,16 @@
         try {
           const proof = await ensureSession();
 
-          // Reset Wasm-side WS counters for a fresh connection (matching backend state)
-          if (wasmModule && wasmModule.openhttpa_ws_reset) {
+          // Derive fresh per-WebSocket HKDF-SHA384 subkeys and reset WS counters
+          let wsSaltQuery = '';
+          if (wasmModule && wasmModule.openhttpa_ws_init) {
+            try {
+              const wsSalt = wasmModule.openhttpa_ws_init(proof.base_id);
+              wsSaltQuery = '&ws-salt=' + encodeURIComponent(wsSalt);
+            } catch (e) {
+              console.warn('[ws] Failed to init WS subkeys:', e);
+            }
+          } else if (wasmModule && wasmModule.openhttpa_ws_reset) {
             try {
               wasmModule.openhttpa_ws_reset(proof.base_id);
             } catch (e) {
@@ -3008,8 +3018,8 @@
             wsBase = wsBase.replace('http://', 'ws://').replace('https://', 'wss://');
           }
 
-          // Use query parameter for AtbId to avoid Sec-WebSocket-Protocol proxy issues
-          const wsUrl = wsBase + '/api/ws?atb-id=' + proof.base_id;
+          // Use query parameters for AtbId and per-WS HKDF salt
+          const wsUrl = wsBase + '/api/ws?atb-id=' + proof.base_id + wsSaltQuery;
 
           logA(ts() + '<span class="ls">→ WS ' + wsUrl + '</span>');
           ws = new WebSocket(wsUrl);
@@ -3464,13 +3474,17 @@
     <footer class="main-footer">
       <div class="sw">
         <p class="f-copy">
-          &copy; 2026 The OpenHTTPA Foundation (openhttpa.org) &middot; High-Assurance Application
-          Layer Protocol
+          &copy; 2026 The OpenHTTPA Foundation (openhttpa.org) &middot; Attestation-First Application
+          Layer Protocol &middot;
+          <span id="tee-status-marker" class="footer-marker"></span>
         </p>
         <p class="f-links">
           Released under Apache-2.0 OR MIT &middot;
-          <a href="https://github.com/OpenHTTPA/openhttpa-rs">GitHub</a> &middot;
-          <a href="https://openhttpa.org">Foundation Site</a> &middot;
+          <a href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/API.md" target="_blank" rel="noopener noreferrer">Technical Specification</a> &middot;
+          <a href="https://www.rfc-editor.org/rfc/rfc9651" target="_blank" rel="noopener noreferrer">RFC 9651</a> &middot;
+          <a href="https://github.com/OpenHTTPA/openhttpa-rs" target="_blank" rel="noopener noreferrer">GitHub</a> &middot;
+          <a href="https://xaitee.com" target="_blank" rel="noopener noreferrer">Integrated by Xaitee</a> &middot;
+          <a href="https://openhttpa.org" target="_blank" rel="noopener noreferrer">Foundation Site</a> &middot;
           <a href="mailto:info@openhttpa.org">Contact Us</a>
         </p>
       </div>

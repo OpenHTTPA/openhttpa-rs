@@ -350,7 +350,7 @@ async fn get_ticket(State(state): State<AppState>, session: OpenHttpaSession) ->
         .seal_session(&durable, Duration::from_secs(3600))
         .expect("seal fail");
     info!("Resumption ticket issued for session {}", session.id());
-    Json(ticket)
+    Json(serde_json::json!({ "ciphertext": hex::encode(&ticket.ticket) }))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1029,6 +1029,13 @@ async fn ws_upgrade_handler(
         warn!(
             "WebSocket upgrade attempted without AtB ID (missing both query 'atb-id' and Sec-WebSocket-Protocol header)"
         );
+    }
+
+    // Forward optional client-generated per-WS HKDF salt (`ws-salt` query param)
+    if let Some(ws_salt_raw) = params.get("ws-salt")
+        && let Ok(hv) = HeaderValue::from_str(ws_salt_raw.trim())
+    {
+        final_headers.insert("Attest-WS-Salt", hv);
     }
 
     let ws = match selected_proto {

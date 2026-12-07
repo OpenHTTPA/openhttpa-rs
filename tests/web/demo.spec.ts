@@ -471,71 +471,70 @@ test.describe('Frontend UI', () => {
     // List of official documentation references with expected correct case-sensitive links.
     const expectedLinks = [
       {
-        selector: 'a[href*="draft-openhttpa-protocol-00.md"]',
+        selector: 'a[href*="draft-openhttpa-protocol-02.md"]',
         expectedHref:
-          'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/ietf/draft-openhttpa-protocol-00.md',
+          'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/ietf/draft-openhttpa-protocol-02.md',
         description: 'IETF Submission Wire Specification (lowercase name)',
       },
       {
         selector: 'a[href*="OPENHTTPA-NIST-Technical-Report.md"]',
         expectedHref:
-          'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/nist/OPENHTTPA-NIST-Technical-Report.md',
+          'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/nist/OPENHTTPA-NIST-Technical-Report.md',
         description: 'NIST Security Analysis Report (uppercase name)',
       },
       {
         selector: 'a[href*="OPENHTTPA-NIST-SP-Security-Guidelines.md"]',
         expectedHref:
-          'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/nist/OPENHTTPA-NIST-SP-Security-Guidelines.md',
+          'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/nist/OPENHTTPA-NIST-SP-Security-Guidelines.md',
         description: 'NIST Operational SP Guidelines (uppercase name)',
       },
       {
         selector: 'a[href*="OPENHTTPA-FIPS-Compliance-Capability.md"]',
         expectedHref:
-          'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/nist/OPENHTTPA-FIPS-Compliance-Capability.md',
+          'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/nist/OPENHTTPA-FIPS-Compliance-Capability.md',
         description: 'NIST FIPS 140-3 Roadmap (uppercase name)',
       },
       {
         selector: 'a[href*="OPENHTTPA-Formal-Threat-Model.md"]',
         expectedHref:
-          'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/security/OPENHTTPA-Formal-Threat-Model.md',
+          'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/security/OPENHTTPA-Formal-Threat-Model.md',
         description: 'Formal Threat Model (uppercase name)',
       },
       {
         selector: 'a[href*="OPENHTTPA-Formal-Verification-Report.md"]',
         expectedHref:
-          'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/security/OPENHTTPA-Formal-Verification-Report.md',
+          'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/security/OPENHTTPA-Formal-Verification-Report.md',
         description: 'Formal Verification Summary (uppercase name)',
       },
       {
         selector: 'a[href*="OPENHTTPA-Privacy-Impact-Assessment.md"]',
         expectedHref:
-          'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/docs/security/OPENHTTPA-Privacy-Impact-Assessment.md',
+          'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/security/OPENHTTPA-Privacy-Impact-Assessment.md',
         description: 'Privacy Impact Assessment (uppercase name)',
       },
       {
         selector: 'a[href*="PROVERIF.md"]',
-        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/formal/PROVERIF.md',
+        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/formal/PROVERIF.md',
         description: 'ProVerif Proof (uppercase name)',
       },
       {
         selector: 'a[href*="TAMARIN.md"]',
-        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/formal/TAMARIN.md',
+        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/formal/TAMARIN.md',
         description: 'Tamarin Prover (uppercase name)',
       },
       {
         selector: 'a[href*="formal/README.md"]',
-        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/formal/README.md',
+        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/formal/README.md',
         description: 'Formal Verification Guide (uppercase/lowercase mix)',
       },
       {
         selector: 'a[href*="DENIABILITY.md"]',
-        expectedHref:
-          'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/formal/DENIABILITY.md',
+        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/formal/DENIABILITY.md',
         description: 'Deniability Analysis (uppercase name)',
       },
       {
         selector: 'a[href$="API.md"]',
-        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/openhttpa/API.md',
+        expectedHref: 'https://github.com/OpenHTTPA/openhttpa-rs/blob/main/API.md',
         description: 'API Reference documentation (uppercase name)',
       },
     ];
@@ -575,10 +574,10 @@ test.describe('Frontend UI', () => {
     expect(invalidCount).toBe(0);
 
     // Negative/Failed Branch Check: Verify that there are absolutely NO links
-    // pointing to the non-existent 'main' branch to prevent future regressions.
-    const mainBranchLinks = page.locator('a[href*="/blob/main/"]');
-    const mainBranchCount = await mainBranchLinks.count();
-    expect(mainBranchCount).toBe(0);
+    // pointing to the legacy 'openhttpa' branch to prevent 404 regressions.
+    const legacyBranchLinks = page.locator('a[href*="/blob/openhttpa/"]');
+    const legacyBranchCount = await legacyBranchLinks.count();
+    expect(legacyBranchCount).toBe(0);
 
     // Negative/Failed Organization Casing Check: Verify that there are absolutely NO links
     // pointing to the lowercase 'openhttpa' organization to prevent casing issues.
@@ -601,19 +600,15 @@ test.describe('Frontend UI', () => {
    *     the page layout, maintaining complete UX integrity.
    */
   test('verify contact email links in footers are correct and functional', async ({ page }) => {
-    // 1. Normal Case: Verify that email links exist and point to mailto:info@openhttpa.org
+    // 1. Normal Case: Verify that the consolidated footer contact email link exists
     const emailLinks = page.locator('a[href="mailto:info@openhttpa.org"]');
-    await expect(emailLinks).toHaveCount(2);
+    await expect(emailLinks).toHaveCount(1);
 
-    // Verify each link individually is visible
-    for (let i = 0; i < 2; i++) {
-      const link = emailLinks.nth(i);
-      await expect(link).toBeVisible();
-
-      // Edge Case: Validate exact attribute matching to ensure clean syntax
-      const href = await link.getAttribute('href');
-      expect(href).toBe('mailto:info@openhttpa.org');
-    }
+    // Verify link is visible and has exact mailto href
+    const link = emailLinks.nth(0);
+    await expect(link).toBeVisible();
+    const href = await link.getAttribute('href');
+    expect(href).toBe('mailto:info@openhttpa.org');
 
     // 2. Failed/Negative Case: Ensure there are no links to incorrect/stale email addresses
     const invalidEmailLinks = page.locator(

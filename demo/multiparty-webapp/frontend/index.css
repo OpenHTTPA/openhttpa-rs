@@ -23,6 +23,7 @@
 }
 html {
   scroll-behavior: smooth;
+  overflow-x: clip;
 }
 body {
   background: var(--bg);
@@ -571,6 +572,8 @@ section,
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 1.65rem;
+  max-width: 100%;
+  overflow-x: auto;
 }
 .kdf-row {
   display: flex;
@@ -1154,8 +1157,22 @@ footer a {
   .nav-links::-webkit-scrollbar {
     display: none;
   }
+  .nav-links a {
+    white-space: nowrap;
+  }
   .hs-diag {
-    grid-template-columns: 90px 1fr 90px;
+    grid-template-columns: 80px minmax(0, 1fr) 80px;
+  }
+  .hs-diag > * {
+    min-width: 0;
+  }
+  .hs-arrow,
+  .arrow-pill {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .section-wrap {
+    overflow-x: clip;
   }
   .cmp-grid {
     grid-template-columns: 1fr;
@@ -1167,13 +1184,20 @@ footer a {
   .cmp-r {
     transform: none;
   }
-  .demo-grid {
+  .demo-grid,
+  .demo-grid-standards,
+  .demo-grid-3,
+  .audit-grid-3,
+  .swarm-stats-grid {
     grid-template-columns: 1fr;
   }
 }
 @media (max-width: 520px) {
+  .hs-diag {
+    grid-template-columns: 62px minmax(0, 1fr) 62px;
+  }
   .hs-actor {
-    padding: 1rem 0.35rem;
+    padding: 1rem 0.25rem;
   }
   .act-icon {
     width: 36px;
@@ -1367,4 +1391,58 @@ input:disabled + .slider:before {
 }
 .f-links a:hover {
   text-decoration: underline;
+}
+
+/* ── Responsive Utility Grids & Ecosystem Callout ─────────────────────── */
+.swarm-stats-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+  margin-top: 1.2rem;
+}
+.demo-grid-standards {
+  grid-template-columns: 1.2fr 1fr 1fr;
+}
+.demo-grid-3 {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+.audit-grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 1rem;
+}
+.ecosystem-callout {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 1.25rem 0 2rem;
+  padding: 0.75rem 1.1rem;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.08), rgba(167, 139, 250, 0.08));
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 10px;
+  font-size: 0.85rem;
+}
+.eco-pill {
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: var(--green);
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+}
+.eco-text {
+  color: var(--text);
+}
+.eco-text a {
+  color: var(--accent);
+  font-weight: 700;
+  text-decoration: none;
+  border-bottom: 1px dashed rgba(56, 189, 248, 0.5);
+}
+.eco-text a:hover {
+  color: #7dd3fc;
+  border-bottom-style: solid;
 }

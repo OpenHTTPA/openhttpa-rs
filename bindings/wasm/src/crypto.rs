@@ -41,6 +41,39 @@ pub struct SessionKeys {
     pub server_mac_key: Vec<u8>,   // 32 B
 }
 
+/// Per-WebSocket AEAD subkeys derived via HKDF-SHA384 from `master_secret` and
+/// a fresh 16-byte `ws_salt`, matching `openhttpa-server::ws::derive_ws_subkeys`.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct WsSubkeys {
+    pub client_write_key: Vec<u8>, // 32 B
+    pub server_write_key: Vec<u8>, // 32 B
+    pub client_write_iv: Vec<u8>,  // 12 B
+    pub server_write_iv: Vec<u8>,  // 12 B
+}
+
+/// Derive per-WebSocket subkeys using HKDF-SHA384(`salt = ws_salt`, `ikm = master_secret`).
+pub fn derive_ws_subkeys(master_secret: &[u8], ws_salt: &[u8; 16]) -> WsSubkeys {
+    let hk = Hkdf::<Sha384>::new(Some(ws_salt), master_secret);
+    let mut swk = vec![0u8; 32];
+    let mut cwk = vec![0u8; 32];
+    let mut swiv = vec![0u8; 12];
+    let mut cwiv = vec![0u8; 12];
+    hk.expand(b"openhttpa_v2_ws_server_key", &mut swk)
+        .expect("HKDF expand swk");
+    hk.expand(b"openhttpa_v2_ws_client_key", &mut cwk)
+        .expect("HKDF expand cwk");
+    hk.expand(b"openhttpa_v2_ws_server_iv", &mut swiv)
+        .expect("HKDF expand swiv");
+    hk.expand(b"openhttpa_v2_ws_client_iv", &mut cwiv)
+        .expect("HKDF expand cwiv");
+    WsSubkeys {
+        client_write_key: cwk,
+        server_write_key: swk,
+        client_write_iv: cwiv,
+        server_write_iv: swiv,
+    }
+}
+
 /// Length-prefix a variable-length field into `ikm`.
 fn encode_lengthed(ikm: &mut Vec<u8>, data: &[u8]) {
     let len: u16 = data
