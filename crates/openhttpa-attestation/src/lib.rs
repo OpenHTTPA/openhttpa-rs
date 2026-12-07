@@ -71,7 +71,7 @@ pub use mock_verifier::MockVerifier;
 #[cfg(any(feature = "ita", feature = "nvidia_nras"))]
 pub use nvidia_remote_verifier::NvidiaRemoteVerifier;
 pub use nvidia_verifier::NvidiaGpuVerifier;
-pub use policy::SimplePolicy;
+pub use policy::{SimplePolicy, classify_silicon_root_bits};
 /// AMD SEV-SNP verifier (M4). Available on all feature configurations;
 /// full chain verification requires `--features amd_snp`.
 pub use snp_verifier::SevSnpVerifier;

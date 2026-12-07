@@ -117,8 +117,17 @@ impl EcdhePair {
 
     /// Generate an ephemeral P-256 key pair.
     ///
+    /// # Security Advisory (Dec 2026)
+    /// Following the December 2026 NSA/CISA/ONCD cryptographic advisories on
+    /// 256-bit elliptic curves, standalone P-256 key exchange is deprecated.
+    /// Use [`HybridKem`] (X25519 + ML-KEM-768) or [`Self::generate_p384`] instead.
+    ///
     /// # Errors
     /// Returns [`Err`] if key generation fails.
+    #[deprecated(
+        since = "0.1.2",
+        note = "P-256 is deprecated following Dec 2026 advisories; use HybridKem (X25519+ML-KEM-768) or generate_p384"
+    )]
     pub fn generate_p256() -> Result<Self, KeyExchangeError> {
         let rng = aws_lc_rs::rand::SystemRandom::new();
         let private_key = EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng)
@@ -488,6 +497,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn p256_round_trip() {
         let alice = EcdhePair::generate_p256().unwrap();
         let bob = EcdhePair::generate_p256().unwrap();
@@ -650,6 +660,7 @@ mod tests {
 
     /// Reject a P-256 public key that is too short.
     #[test]
+    #[allow(deprecated)]
     fn p256_reject_truncated_public_key() {
         let alice = EcdhePair::generate_p256().unwrap();
         let short_key = vec![0x04, 0x01, 0x02]; // Invalid uncompressed point

@@ -68,7 +68,7 @@ use crate::atb_registry::AtbRegistry;
 /// ## Rotation
 /// ```rust,no_run
 /// use openhttpa_server::handlers::ChallengeKey;
-/// let key = ChallengeKey::new([0u8; 32]);
+/// let key = ChallengeKey::generate().expect("OS CSPRNG");
 /// // … later, at operator command:
 /// let mut new_key = [0u8; 32];
 /// getrandom::fill(&mut new_key).unwrap();
@@ -78,10 +78,54 @@ use crate::atb_registry::AtbRegistry;
 pub struct ChallengeKey(Arc<RwLock<[u8; 32]>>);
 
 impl ChallengeKey {
+    /// Generate a fresh 32-byte `ChallengeKey` from the OS CSPRNG.
+    ///
+    /// # Errors
+    /// Returns [`Err`] if the OS RNG fails or produces an all-zero buffer.
+    pub fn generate() -> Result<Self, &'static str> {
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).map_err(|_| "OS CSPRNG failure generating ChallengeKey")?;
+        Self::try_new(key)
+    }
+
+    /// Create a new `ChallengeKey`, rejecting an all-zero key in all builds.
+    ///
+    /// # Errors
+    /// Returns [`Err`] if `key` is all zeros.
+    pub fn try_new(key: [u8; 32]) -> Result<Self, &'static str> {
+        if key == [0u8; 32] {
+            return Err("DOC-01: all-zero ChallengeKey is forbidden");
+        }
+        Ok(Self(Arc::new(RwLock::new(key))))
+    }
+
     /// Create a new `ChallengeKey` from a 32-byte secret.
+    ///
+    /// # Panics
+    /// Panics in release builds if `key` is all zeros (DOC-01).
     #[must_use]
     pub fn new(key: [u8; 32]) -> Self {
+        #[cfg(not(debug_assertions))]
+        assert!(
+            key != [0u8; 32],
+            "DOC-01: all-zero ChallengeKey is forbidden in release builds; use ChallengeKey::generate()"
+        );
         Self(Arc::new(RwLock::new(key)))
+    }
+
+    /// Atomically replace the current key, rejecting an all-zero key in all builds.
+    ///
+    /// # Errors
+    /// Returns [`Err`] if `new_key` is all zeros.
+    ///
+    /// # Panics
+    /// Panics if the internal `RwLock` has been poisoned by a previous panic.
+    pub fn try_rotate(&self, new_key: [u8; 32]) -> Result<(), &'static str> {
+        if new_key == [0u8; 32] {
+            return Err("DOC-01: rotating to an all-zero ChallengeKey is forbidden");
+        }
+        *self.0.write().expect("challenge key RwLock poisoned") = new_key;
+        Ok(())
     }
 
     /// Atomically replace the current key.  All subsequent challenge
@@ -89,8 +133,14 @@ impl ChallengeKey {
     /// the old key will be rejected after their 5-minute window expires.
     ///
     /// # Panics
-    /// Panics if the internal `RwLock` has been poisoned by a previous panic.
+    /// Panics in release builds if `new_key` is all zeros (DOC-01), or if the
+    /// internal `RwLock` has been poisoned by a previous panic.
     pub fn rotate(&self, new_key: [u8; 32]) {
+        #[cfg(not(debug_assertions))]
+        assert!(
+            new_key != [0u8; 32],
+            "DOC-01: rotating to an all-zero ChallengeKey is forbidden in release builds"
+        );
         *self.0.write().expect("challenge key RwLock poisoned") = new_key;
     }
 

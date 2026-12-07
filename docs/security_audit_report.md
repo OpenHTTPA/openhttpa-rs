@@ -76,6 +76,27 @@ in all documentation.
 server-preference ordering as documented in the formal model.  
 **Fix**: Changed to server-preference iteration.
 
+### PQC-P256-01 — December 2026 P-256 Cryptographic Advisory & Silicon Root Mitigation (P1)
+
+**Components**: `crates/openhttpa-crypto/src/{key_exchange,signature}.rs`, `crates/openhttpa-attestation/src/policy.rs`  
+**Status**: ✅ FIXED  
+**Description**: Following the December 2026 NSA/CISA/ONCD advisories on 256-bit elliptic curves,
+legacy P-256 key-generation helpers remained undeprecated, and `SimplePolicy` lacked
+enforcement controls for TEE platforms whose unmodifiable silicon roots still emit ECDSA P-256
+(Intel TDX/SGX DCAP) versus ECDSA P-384 (AMD SEV-SNP, AWS Nitro, NVIDIA Hopper).  
+**Fix**: Deprecated `EcdhePair::generate_p256` and `EcdsaKeyPair::generate_p256`; added
+`classify_silicon_root_bits()`, `SimplePolicy::min_silicon_root_bits`, and
+`SimplePolicy::require_composite_for_p256` with fail-closed semantics on missing/unknown hardware models.
+
+### DOC-01-ENFORCE — Runtime All-Zero `ChallengeKey` Rejection (P1)
+
+**Component**: `crates/openhttpa-server/src/handlers.rs`  
+**Status**: ✅ FIXED  
+**Description**: `ChallengeKey::new` and `ChallengeKey::rotate` previously accepted `[0u8; 32]`
+without runtime enforcement.  
+**Fix**: Added `ChallengeKey::generate()` (OS CSPRNG), `try_new()` / `try_rotate()` (rejecting
+all-zero keys in all builds), and release-build fail-closed assertions in `new()` / `rotate()`.
+
 ---
 
 _For the complete audit methodology and findings, see the formal audit artifact in the

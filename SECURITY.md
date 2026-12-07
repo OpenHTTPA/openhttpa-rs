@@ -99,19 +99,21 @@ freshness challenges issued during the preflight phase.
 **Initialization**
 
 ```rust
-let mut key_bytes = [0u8; 32];
-getrandom::getrandom(&mut key_bytes).expect("RNG failure");
-let challenge_key = openhttpa_server::ChallengeKey::new(key_bytes);
+let challenge_key = openhttpa_server::handlers::ChallengeKey::generate()
+    .expect("OS CSPRNG failure");
 ```
 
-Never use an all-zero key in production. Generate the key from a
-cryptographically secure RNG at server startup.
+Never use an all-zero key in production. `ChallengeKey::try_new` and
+`ChallengeKey::try_rotate` reject `[0u8; 32]` in all builds, and
+`ChallengeKey::new` / `ChallengeKey::rotate` panic in release builds if given
+an all-zero key.
 
 **Rotation**
 
-`ChallengeKey::rotate(new_key)` atomically replaces the key without restarting
-the server. Challenges issued with the old key expire after their 5-minute
-freshness window; no explicit revocation of in-flight challenges is required.
+`ChallengeKey::try_rotate(new_key)` (or `rotate`) atomically replaces the key
+without restarting the server. Challenges issued with the old key expire after
+their 5-minute freshness window; no explicit revocation of in-flight challenges
+is required.
 
 Rotate the key:
 
@@ -124,6 +126,29 @@ Rotate the key:
 A compromised `challenge_key` allows an attacker to forge valid challenges, but
 does NOT break session key secrecy (the session keys are bound to the ECDH/KEM
 transcript, not to the challenge).
+
+### Post-P-256 Silicon Root & Autonomous AI-Attacker Hardening (Dec 2026)
+
+Following the December 2026 NSA/CISA/ONCD advisories on 256-bit elliptic curves
+(NIST P-256 / `secp256r1`) and the rise of autonomous AI exploit agents:
+
+- **Network Identity & Key Exchange**: `OpenHTTPA` uses **ML-DSA-65 (FIPS 204)**
+  with domain-separated context strings for network identity and **hybrid
+  X25519 + ML-KEM-768 (FIPS 203)** for key exchange. Legacy `EcdhePair::generate_p256`
+  and `EcdsaKeyPair::generate_p256` APIs are deprecated.
+- **Mitigating Unmodifiable TEE Silicon Roots**: Operators cannot change Intel
+  TDX/SGX DCAP silicon (which emits ECDSA P-256 hardware quotes). Use
+  `openhttpa_attestation::SimplePolicy`:
+  - Set `require_composite_for_p256 = true` to require that any P-256 primary
+    quote (Intel TDX/SGX) is paired with at least one verified >=384-bit
+    secondary hardware quote (e.g. NVIDIA Hopper/Blackwell GPU P-384 or AMD
+    SEV-SNP / AWS Nitro co-attestation).
+  - Or set `min_silicon_root_bits = Some(384)` to require P-384+ silicon roots
+    (AMD SEV-SNP, AWS Nitro) exclusively. Both modes fail closed on missing or
+    unrecognized `hwmodel` claims.
+- **0-RTT Replay & Payment Safety**: `Rtt0ResumptionMiddleware` strictly rejects
+  all non-safe HTTP methods (`POST`, `PUT`, `DELETE`, `PATCH`) with `425 Too
+Early` and enforces atomic nonce consumption via `DistributedReplayGuard`.
 
 ---
 

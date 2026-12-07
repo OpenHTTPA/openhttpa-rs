@@ -142,6 +142,16 @@ graph TD
 - **Description**: In the Confidential Oracle Bridge scenario, $\mathcal{A}$ intercepts the Web2 response and attempts to swap it with a stale or malicious payload before it is processed by the TEE.
 - **Mitigation**: **Hardware-Verified TLS/`OpenHTTPA` Fetch**. The `OracleNode` MUST perform the fetch using a hardware-verified secure channel (either standard TLS terminated inside the TEE or a nested `OpenHTTPA` session). The resulting data is then bound to the AtHS session transcript, ensuring end-to-end provenance.
 
+### T-12: Silicon Root Curve Degradation (ECDSA P-256 DCAP Exposure)
+
+- **Description**: Following the December 2026 advisories on classical AI-assisted weaknesses in 256-bit elliptic curves (NIST P-256), $\mathcal{A}$ targets TEE platforms whose unmodifiable hardware attestation roots still sign quotes with ECDSA P-256 (e.g., Intel TDX/SGX DCAP) rather than ECDSA P-384 (AMD SEV-SNP, AWS Nitro, NVIDIA Hopper).
+- **Mitigation**: **Post-Quantum Network Identity + Composite / Multi-Silicon Policy**. `OpenHTTPA` eliminates classical ECDSA from network identity (ML-DSA-65) and session key exchange (hybrid X25519 + ML-KEM-768). At the attestation policy layer, `SimplePolicy::require_composite_for_p256` and `min_silicon_root_bits` enforce that P-256 silicon quotes are either paired with verified >=384-bit secondary hardware quotes or rejected in favor of P-384+ silicon roots, failing closed on unknown hardware models.
+
+### T-13: Autonomous AI-Agent Exploitation & Confused-Deputy Chains
+
+- **Description**: Autonomous offensive AI agents probe protocol parsers, state machines, misconfigurations (e.g., all-zero `ChallengeKey`, unsafe 0-RTT retries), and indirect prompt-injection paths at machine speed to subvert attested endpoints.
+- **Mitigation**: **Fail-Closed Defaults, Strict 0-RTT Safety, and AHL + Policy-as-Code**. `ChallengeKey` enforces CSPRNG generation and rejects all-zero keys; `Rtt0ResumptionMiddleware` rejects non-safe HTTP methods (`POST`/`PUT`/`DELETE`/`PATCH`) with `425 Too Early` and atomic nonce tracking; AHL cryptographically binds L7 HTTP semantics; and OPA/Rego policy engines enforce deterministic capability boundaries inside receiving enclaves.
+
 ## 7. Attack Tree Analysis
 
 ### Goal: Exfiltrate A-02 (Enclave Data)

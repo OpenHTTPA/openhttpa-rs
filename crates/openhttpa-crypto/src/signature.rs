@@ -41,8 +41,17 @@ pub struct EcdsaKeyPair {
 impl EcdsaKeyPair {
     /// Generate a new P-256 ECDSA key pair.
     ///
+    /// # Security Advisory (Dec 2026)
+    /// Following the December 2026 NSA/CISA/ONCD advisories on 256-bit elliptic
+    /// curves, ECDSA P-256 MUST NOT be used for network identity or AHL signing.
+    /// Use [`crate::pqc::MlDsaKeyPair`] (FIPS 204 ML-DSA-65) or [`Self::generate_p384`] instead.
+    ///
     /// # Errors
     /// Returns [`Err`] if key generation or PKCS#8 encoding fails.
+    #[deprecated(
+        since = "0.1.2",
+        note = "ECDSA P-256 is deprecated following Dec 2026 advisories; use MlDsaKeyPair (ML-DSA-65) or generate_p384"
+    )]
     pub fn generate_p256() -> Result<Self, SignatureError> {
         Self::generate_inner(&ECDSA_P256_SHA256_FIXED_SIGNING)
     }
@@ -81,6 +90,10 @@ impl EcdsaKeyPair {
     }
 
     /// Verify an ECDSA-P256 signature.
+    ///
+    /// **Note:** Retained for legacy verification and hardware attestation quote
+    /// chains whose silicon roots still emit ECDSA P-256 (e.g. Intel DCAP).
+    /// Do not accept standalone P-256 for network identity; use ML-DSA-65.
     ///
     /// # Errors
     /// Returns [`Err`] if the signature is invalid or the key is malformed.
@@ -122,6 +135,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn ecdsa_p256_sign_verify() {
         let kp = EcdsaKeyPair::generate_p256().unwrap();
         let msg = b"attest header lines";
@@ -130,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn ecdsa_p256_tamper_fails() {
         let kp = EcdsaKeyPair::generate_p256().unwrap();
         let msg = b"original";
