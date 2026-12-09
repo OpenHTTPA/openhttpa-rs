@@ -143,11 +143,22 @@ where
 /// nonces to be rejected as replays. This is a `DoS` vector: an adversary can
 /// exhaust the filter by submitting `items` unique nonces.
 ///
+/// ## Rotation and the retention guarantee (MED-01, VV-02)
+///
+/// [`LocalReplayGuard::rotate`] swaps in a fresh filter while retaining the
+/// previous one as a read-only overlap filter; a nonce seen in *either* filter
+/// is rejected. A nonce accepted at time `t` is therefore remembered until the
+/// **second** rotation after `t`, i.e. for at least one full rotation interval.
+///
+/// The rotation interval must consequently be **at least** the longest period
+/// for which a replayed message could otherwise be accepted (for 0-RTT, the
+/// session-ticket lifetime). A shorter interval — e.g. `ttl / 2` — lets a
+/// nonce accepted just before a rotation be forgotten while its ticket is still
+/// valid, re-opening the replay window.
+///
 /// **Mitigations required in production:**
-/// - Set `items` to at least `2 × peak_requests_per_TTL`.
-/// - Call [`LocalReplayGuard::rotate`] periodically (e.g. every `ttl / 2`).
-///   `rotate` swaps in a fresh filter while retaining the previous one as an
-///   overlap filter; nonces seen in *either* filter are still rejected (MED-01).
+/// - Set `items` to at least `2 × peak_requests_per_interval`.
+/// - Rotate with an interval `≥ ticket lifetime` (see above).
 /// - For multi-node deployments, use `RedisReplayGuard` instead.
 ///
 /// ## Rotation example
@@ -159,31 +170,58 @@ where
 /// let guard = Arc::new(LocalReplayGuard::new(100_000, 0.001));
 /// // … wire into Rtt0ResumptionLayer …
 ///
-/// // In a background task, rotate every half-TTL:
+/// // In a background task, rotate once per ticket lifetime (never faster):
 /// // guard.rotate();
 /// ```
 pub struct LocalReplayGuard {
-    /// The current (active) Bloom filter — all new nonces are written here.
-    bloom: Mutex<Bloom<Vec<u8>>>,
-    /// MED-01: the previous filter retained after a rotation.
-    ///
-    /// During the overlap window (one full TTL after rotation) legitimate
-    /// nonces that were accepted just before the rotate call will still be
-    /// detected as replays.  The overlap filter is *read-only* after rotation.
-    prev_bloom: Mutex<Option<Bloom<Vec<u8>>>>,
+    /// Active and overlap filters behind **one** lock (VV-01), so that a
+    /// lookup in both filters and the insert form a single atomic step with
+    /// respect to [`Self::rotate`].
+    filters: Mutex<BloomPair>,
     /// Number of items the filter was sized for. Used to detect exhaustion.
     capacity: usize,
     /// Configured false-positive rate preserved across [`Self::rotate`] calls.
     fp_rate: f64,
-    /// Approximate count of items inserted into the current filter.
-    count: std::sync::atomic::AtomicUsize,
+}
+
+/// The double-buffered filter state of a [`LocalReplayGuard`].
+struct BloomPair {
+    /// The current (active) Bloom filter — all new nonces are written here.
+    active: Bloom<Vec<u8>>,
+    /// MED-01: the previous filter retained after a rotation (read-only).
+    prev: Option<Bloom<Vec<u8>>>,
+    /// Number of items inserted into `active`.
+    count: usize,
+}
+
+impl BloomPair {
+    fn contains(&self, item: &Vec<u8>) -> bool {
+        self.active.check(item) || self.prev.as_ref().is_some_and(|p| p.check(item))
+    }
+
+    fn insert(&mut self, item: &Vec<u8>) {
+        self.active.set(item);
+        self.count = self.count.saturating_add(1);
+    }
+}
+
+/// Canonical filter item for `(key, nonce)`: `key ‖ 0x00 ‖ nonce_be`.
+///
+/// Every guard operation must use this encoding (VV-01: `accept` previously
+/// inserted the bare nonce, so `check` never saw nonces committed by `accept`).
+fn replay_item(key: &str, nonce: u64) -> Vec<u8> {
+    let mut item = Vec::with_capacity(key.len() + 1 + 8);
+    item.extend_from_slice(key.as_bytes());
+    item.push(0u8);
+    item.extend_from_slice(&nonce.to_be_bytes());
+    item
 }
 
 impl LocalReplayGuard {
     /// Create a new `LocalReplayGuard`.
     ///
     /// * `items` — expected number of unique nonces per rotation period.
-    ///   Size to at least `2 × peak_requests_per_TTL`.
+    ///   Size to at least `2 × peak_requests_per_interval`.
     /// * `fp_rate` — desired false-positive rate at `items` capacity (e.g. `0.001`).
     ///
     /// # Panics
@@ -191,14 +229,27 @@ impl LocalReplayGuard {
     #[must_use]
     pub fn new(items: usize, fp_rate: f64) -> Self {
         Self {
-            bloom: Mutex::new(
-                Bloom::new_for_fp_rate(items, fp_rate).expect("Bloom filter params valid"),
-            ),
-            prev_bloom: Mutex::new(None),
+            filters: Mutex::new(BloomPair {
+                active: Self::fresh_filter(items, fp_rate),
+                prev: None,
+                count: 0,
+            }),
             capacity: items,
             fp_rate,
-            count: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn fresh_filter(items: usize, fp_rate: f64) -> Bloom<Vec<u8>> {
+        Bloom::new_for_fp_rate(items, fp_rate).expect("Bloom filter params valid")
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BloomPair> {
+        // The critical sections never panic mid-update, so a poisoned lock
+        // still guards consistent state; fail-open on poison is not possible
+        // because the data itself is intact.
+        self.filters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Create a new `LocalReplayGuard` that automatically rotates its internal
@@ -209,9 +260,10 @@ impl LocalReplayGuard {
     /// the returned guard is dropped.
     ///
     /// * `items`   — expected unique nonces per rotation period (size to at
-    ///   least `2 × peak_requests_per_TTL`).
+    ///   least `2 × peak_requests_per_interval`).
     /// * `fp_rate`  — desired false-positive rate at `items` capacity.
-    /// * `interval` — how often to rotate the filter (typically `ttl / 2`).
+    /// * `interval` — how often to rotate the filter. Must be **at least** the
+    ///   ticket lifetime; see the type-level docs (VV-02).
     ///
     /// # Panics
     /// Panics if called outside a Tokio runtime.
@@ -226,6 +278,9 @@ impl LocalReplayGuard {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // The first tick completes immediately; skip it so the initial
+            // filter is retained for a full interval like every later one.
+            ticker.tick().await;
             loop {
                 ticker.tick().await;
                 match weak.upgrade() {
@@ -237,34 +292,26 @@ impl LocalReplayGuard {
         });
         guard
     }
+
+    /// Whether the active filter has reached 80 % of its sized capacity.
     #[must_use]
     pub fn is_near_capacity(&self) -> bool {
-        self.count.load(std::sync::atomic::Ordering::Relaxed) >= (self.capacity * 4 / 5)
+        self.lock().count >= (self.capacity * 4 / 5)
     }
 
     /// Replace the active filter with a fresh empty filter (MED-01 double-buffer).
     ///
-    /// The previous filter is retained as an *overlap buffer*.  During
-    /// `check_and_accept`, a nonce is rejected if it appears in **either** the
-    /// active or the overlap filter, ensuring that nonces accepted just before
-    /// a rotation are still detected as replays throughout the remainder of
-    /// their TTL window.
-    ///
-    /// Call this from a periodic Tokio task once the session TTL has elapsed
-    /// or when [`Self::is_near_capacity`] returns `true`.
-    ///
-    /// # Panics
-    /// Panics if either internal `Mutex` is poisoned.
+    /// The previous filter is retained as an *overlap buffer*; nonces in
+    /// **either** filter are rejected. See the type-level docs for the
+    /// required rotation interval.
     pub fn rotate(&self) {
-        let new_filter =
-            Bloom::new_for_fp_rate(self.capacity, self.fp_rate).expect("Bloom filter params valid");
-        let mut bloom = self.bloom.lock().expect("bloom mutex poisoned");
-        let old = std::mem::replace(&mut *bloom, new_filter);
-        drop(bloom);
-
-        *self.prev_bloom.lock().expect("prev_bloom mutex poisoned") = Some(old);
-        self.count.store(0, std::sync::atomic::Ordering::Relaxed);
-
+        let fresh = Self::fresh_filter(self.capacity, self.fp_rate);
+        {
+            let mut f = self.lock();
+            let old = std::mem::replace(&mut f.active, fresh);
+            f.prev = Some(old);
+            f.count = 0;
+        }
         tracing::info!(
             capacity = self.capacity,
             "LocalReplayGuard rotated — overlap filter retained"
@@ -272,41 +319,28 @@ impl LocalReplayGuard {
     }
 }
 
-impl DistributedReplayGuard for LocalReplayGuard {
-    /// Atomically check and set in a single mutex lock.
-    ///
-    /// Holding the lock for both the check and the insert ensures no TOCTOU
-    /// race between two concurrent callers with the same nonce.
-    ///
-    /// MED-01: also consults the overlap (previous) filter so that nonces
-    /// accepted just before a rotation are still rejected as replays.
-    fn check_and_accept(
-        &self,
-        key: &str,
-        nonce: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ReplayError>> + Send + '_>>
-    {
-        let mut item_bytes = Vec::with_capacity(key.len() + 1 + 8);
-        item_bytes.extend_from_slice(key.as_bytes());
-        item_bytes.push(0u8);
-        item_bytes.extend_from_slice(&nonce.to_be_bytes());
-        Box::pin(async move {
-            // Check overlap filter first (read-only, no insertion).
-            if let Some(ref prev) = *self.prev_bloom.lock().expect("prev_bloom mutex poisoned")
-                && prev.check(&item_bytes)
-            {
-                return Err(ReplayError::Replay(nonce));
-            }
+type ReplayFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ReplayError>> + Send + 'a>>;
 
-            let mut bloom = self.bloom.lock().expect("bloom mutex poisoned");
-            if bloom.check(&item_bytes) {
-                return Err(ReplayError::Replay(nonce));
-            }
-            bloom.set(&item_bytes);
-            drop(bloom);
-            self.count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if self.is_near_capacity() {
+impl DistributedReplayGuard for LocalReplayGuard {
+    /// Atomically check both filters and insert under a single lock.
+    ///
+    /// Holding one lock across the lookup in the active **and** overlap
+    /// filters and the insert means neither a concurrent caller with the same
+    /// nonce nor a concurrent [`LocalReplayGuard::rotate`] can interleave
+    /// (VV-01).
+    fn check_and_accept(&self, key: &str, nonce: u64) -> ReplayFuture<'_> {
+        let item = replay_item(key, nonce);
+        Box::pin(async move {
+            let near_capacity = {
+                let mut f = self.lock();
+                if f.contains(&item) {
+                    return Err(ReplayError::Replay(nonce));
+                }
+                f.insert(&item);
+                f.count >= self.capacity * 4 / 5
+            };
+            if near_capacity {
                 tracing::warn!(
                     capacity = self.capacity,
                     "LocalReplayGuard approaching capacity — \
@@ -317,28 +351,10 @@ impl DistributedReplayGuard for LocalReplayGuard {
         })
     }
 
-    fn check(
-        &self,
-        key: &str,
-        nonce: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ReplayError>> + Send + '_>>
-    {
-        let mut item_bytes = Vec::with_capacity(key.len() + 1 + 8);
-        item_bytes.extend_from_slice(key.as_bytes());
-        item_bytes.push(0u8);
-        item_bytes.extend_from_slice(&nonce.to_be_bytes());
+    fn check(&self, key: &str, nonce: u64) -> ReplayFuture<'_> {
+        let item = replay_item(key, nonce);
         Box::pin(async move {
-            if let Some(ref prev) = *self.prev_bloom.lock().expect("prev_bloom mutex poisoned")
-                && prev.check(&item_bytes)
-            {
-                return Err(ReplayError::Replay(nonce));
-            }
-            if self
-                .bloom
-                .lock()
-                .expect("bloom mutex poisoned")
-                .check(&item_bytes)
-            {
+            if self.lock().contains(&item) {
                 Err(ReplayError::Replay(nonce))
             } else {
                 Ok(())
@@ -346,19 +362,10 @@ impl DistributedReplayGuard for LocalReplayGuard {
         })
     }
 
-    fn accept(
-        &self,
-        _key: &str,
-        nonce: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ReplayError>> + Send + '_>>
-    {
+    fn accept(&self, key: &str, nonce: u64) -> ReplayFuture<'_> {
+        let item = replay_item(key, nonce);
         Box::pin(async move {
-            self.bloom
-                .lock()
-                .expect("bloom mutex poisoned")
-                .set(&nonce.to_be_bytes().to_vec());
-            self.count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.lock().insert(&item);
             Ok(())
         })
     }
@@ -467,9 +474,28 @@ where
                     }
                 };
 
-                // SEC-02: Check distributed replay guard using the ticket's internal nonce.
-                // We use the AtbId as the key for the replay guard window.
-                let nonce = durable_state.client_counter; // In 0-RTT, the nonce is bound to the state
+                // ADR-006: a 0-RTT flight MUST carry a fresh salt; the flight's
+                // keys are derived from it, so restoring the ticket's original
+                // keys (and with them already-used AEAD nonces) is impossible.
+                let Some(rtt0_salt) = openhttpa_headers::decode_attest_ticket(req.headers())
+                    .ok()
+                    .and_then(|d| d.salt)
+                else {
+                    tracing::warn!("Rejected 0-RTT ticket without an Attest-Ticket salt");
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = http::StatusCode::UNAUTHORIZED;
+                    return Ok(resp);
+                };
+
+                // SEC-02: every ticket is single-use. Key the distributed guard
+                // on the session and a digest of the sealed ticket itself
+                // (tickets carry a random AEAD nonce, so each is distinct);
+                // snapshot counters are not unique once a resumed session,
+                // whose counters restart (ADR-006), issues tickets of its own.
+                let nonce = {
+                    let digest = <sha2::Sha256 as sha2::Digest>::digest(&ticket_raw);
+                    u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 is 32 bytes"))
+                };
                 let atb_id_str = durable_state.id.to_string();
 
                 // SEC-03: Use the atomic check_and_accept to avoid
@@ -481,22 +507,13 @@ where
                     return Ok(resp);
                 }
 
-                // SA-05: Handle 0-RTT key derivation if salt is present
-                let rtt0_salt = openhttpa_headers::decode_attest_ticket(req.headers())
-                    .ok()
-                    .and_then(|d| d.salt);
-
-                if let Some(salt) = rtt0_salt
-                    && let Ok(k) = openhttpa_core::handshake::SessionKeys::derive_0rtt(
-                        &durable_state.resumption_secret,
-                        &salt,
-                    )
-                {
-                    tracing::debug!("Deriving fresh 0-RTT keys");
-                    durable_state.keys = openhttpa_core::session::SealedSessionKeys::new(k);
+                // SA-05 / ADR-006: fresh 0-RTT keys, counters restart at 1.
+                if let Err(e) = durable_state.begin_rtt0(&rtt0_salt) {
+                    tracing::error!(error = %e, "0-RTT key derivation failed");
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+                    return Ok(resp);
                 }
-
-                // Nonce was already committed atomically above by check_and_accept.
 
                 let session = AttestSession::from_durable(&durable_state);
                 if let Err(e) = registry.insert(session.clone()) {
@@ -618,6 +635,67 @@ mod tests {
         assert!(guard.check_and_accept("", 7).await.is_ok());
     }
 
+    // ── VV-01 regressions ─────────────────────────────────────────────────
+
+    /// `accept` must commit the same `(key, nonce)` item that `check` and
+    /// `check_and_accept` look up (it previously inserted the bare nonce).
+    #[tokio::test]
+    async fn accept_is_visible_to_check_and_check_and_accept() {
+        let guard = LocalReplayGuard::new(1000, 0.001);
+        guard.accept("atb-1", 5).await.unwrap();
+        assert!(matches!(
+            guard.check("atb-1", 5).await,
+            Err(ReplayError::Replay(5))
+        ));
+        assert!(matches!(
+            guard.check_and_accept("atb-1", 5).await,
+            Err(ReplayError::Replay(5))
+        ));
+        // Keys are distinct namespaces.
+        assert!(guard.check("atb-2", 5).await.is_ok());
+    }
+
+    /// A replay racing a rotation must never be accepted twice: the lookup in
+    /// both filters and the insert are one atomic step w.r.t. `rotate`.
+    /// Each round races 4 submissions of one nonce against exactly one
+    /// rotation, so the overlap filter must still catch every replay.
+    #[test]
+    fn replay_never_accepted_twice_across_concurrent_rotation() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let guard = Arc::new(LocalReplayGuard::new(1 << 16, 0.000_1));
+        for nonce in 0..2_000u64 {
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(5));
+            let mut threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let (g, a, b) = (guard.clone(), accepted.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .unwrap();
+                        b.wait();
+                        if rt.block_on(g.check_and_accept("k", nonce)).is_ok() {
+                            a.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                })
+                .collect();
+            threads.push({
+                let (g, b) = (guard.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    b.wait();
+                    g.rotate();
+                })
+            });
+            for t in threads {
+                t.join().unwrap();
+            }
+            let n = accepted.load(Ordering::SeqCst);
+            assert_eq!(n, 1, "nonce {nonce} accepted {n} times");
+        }
+    }
+
     // ── is_near_capacity ─────────────────────────────────────────────────
 
     #[test]
@@ -626,10 +704,10 @@ mod tests {
         // At 0 items, not near capacity.
         assert!(!guard.is_near_capacity());
         // Manually bump counter to exactly 80% (8/10).
-        guard.count.store(8, std::sync::atomic::Ordering::Relaxed);
+        guard.lock().count = 8;
         assert!(guard.is_near_capacity());
         // Below threshold (7/10 = 70%).
-        guard.count.store(7, std::sync::atomic::Ordering::Relaxed);
+        guard.lock().count = 7;
         assert!(!guard.is_near_capacity());
     }
 

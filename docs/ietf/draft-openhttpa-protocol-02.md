@@ -875,9 +875,10 @@ To achieve the required `< 5ms overhead` SLA in distributed Agentic Swarms, clie
 
 ### 0-RTT Cryptographic Binding
 
-1. The client derives an early `Handshake_PRK` using the decoupled `Resumption Master Secret` from the opaque ticket.
-2. Early session keys are expanded utilizing a specialized label: `openhttpa_v2_0rtt` and a newly generated 16-byte random salt.
-3. The server validates the ticket, enforces safe methods, and transparently decrypts the 0-RTT request.
+1. The client derives an early `Handshake_PRK` from the `Resumption Master Secret` of the parent 1-RTT session in which the ticket was issued; the ticket itself is opaque to the client and is sent in clear in `Attest-Ticket-Resumption`.
+2. Early session keys are expanded utilizing a specialized label: `openhttpa_v2_0rtt` and a newly generated 16-byte random salt. The salt MUST be present (`Attest-Ticket` mode `0x01`); a server MUST reject a 0-RTT flight without one, and MUST NOT resume the ticket's original session keys, whose AEAD nonces have already been used by the parent session.
+3. Both peers restart the client and server AEAD counters at 1 and start an empty replay window under the early keys, and address the flight as a new AtB whose identifier is `SHA-384("openhttpa 0rtt atb" || parent_AtB_ID || salt)` truncated to a 128-bit UUID (version 4 bits set), so that the flight never replaces its parent session.
+4. The server validates the ticket, enforces safe methods and single use of the ticket, and decrypts the 0-RTT request.
 
 ### 0-RTT Forward Secrecy Limitations
 

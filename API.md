@@ -71,9 +71,20 @@ The request body is encrypted using AES-256-GCM (or negotiated AEAD) using the d
 
 ### Phase 5: Session Resumption
 
-Clients can skip the hybrid KEM handshake using a PSK from a previous session ticket.
+Clients can skip the hybrid KEM handshake using a resumption ticket issued inside a previous
+session ([ADR-006](docs/adr/ADR-006-rtt0-fresh-keys-and-flight-id.md)).
 
-- **Header**: `Attest-Ticket: <opaque_ticket_data>`
+- **Header**: `Attest-Ticket-Resumption: <hex(opaque_ticket)>` — sealed by the server; opaque to
+  the client.
+- **Header**: `Attest-Ticket: base64(BE_u64(counter) ‖ 0x01 ‖ salt[16] ‖ HMAC)` — the 0-RTT mode
+  byte `0x01` and a fresh 16-byte `salt` are **mandatory**; a flight without a salt is rejected with
+  `401`.
+- **Keys**: `SessionKeys::derive_0rtt(resumption_master_secret, salt)`; both peers restart the AEAD
+  counters at 1 and start an empty replay window.
+- **Session id**: the flight is addressed (`Attest-Base-ID`) as
+  `AtbId::from_bytes(SHA-384("openhttpa 0rtt atb" ‖ parent_uuid ‖ salt)[..16])`, so it never
+  replaces the parent session.
+- **Methods**: only safe methods; others receive `425 Too Early`. Each ticket is single-use.
 
 ### Phase 6: Oblivious `OpenHTTPA` (O-HTTPA)
 

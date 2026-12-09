@@ -195,6 +195,56 @@ pub struct DurableSessionState {
     pub attestation_result: Option<VerificationResult>,
 }
 
+/// Domain separator for naming a 0-RTT flight (ADR-006).
+const RTT0_ATB_ID_LABEL: &[u8] = b"openhttpa 0rtt atb";
+
+/// The `AtbId` of the 0-RTT flight resuming `parent` with `rtt0_salt`.
+#[must_use]
+pub fn rtt0_atb_id(parent: &AtbId, rtt0_salt: &[u8; 16]) -> AtbId {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha384::new();
+    h.update(RTT0_ATB_ID_LABEL);
+    h.update(parent.as_uuid().as_bytes());
+    h.update(rtt0_salt);
+    let digest = h.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    AtbId::from_bytes(bytes)
+}
+
+impl DurableSessionState {
+    /// Turn a resumed snapshot into the state of a 0-RTT flight (ADR-006).
+    ///
+    /// Both peers call this with the same `rtt0_salt` (sent in the
+    /// `Attest-Ticket` header): the session keys are replaced by
+    /// `SessionKeys::derive_0rtt(resumption_secret, salt)` and, because those
+    /// keys are fresh, the AEAD counters restart at 1 and the replay window is
+    /// emptied. The flight is a session of its own, named
+    /// `AtbId::from_bytes(SHA-384("openhttpa 0rtt atb" ‖ parent_id ‖ salt)[..16])`,
+    /// so it never replaces a still-live parent session.
+    ///
+    /// Restoring the snapshot's *original* keys with its counters is never
+    /// safe: the snapshot is taken before later messages of the live session
+    /// were sealed, so its counters have already been used under those keys
+    /// and resuming them would reuse AES-GCM `(key, nonce)` pairs.
+    ///
+    /// # Errors
+    /// Returns an error if key derivation fails.
+    pub fn begin_rtt0(
+        &mut self,
+        rtt0_salt: &[u8; 16],
+    ) -> Result<(), openhttpa_crypto::hkdf::HkdfError> {
+        let keys = SessionKeys::derive_0rtt(&self.resumption_secret, rtt0_salt)?;
+        self.keys = SealedSessionKeys::new(keys);
+        self.id = rtt0_atb_id(&self.id, rtt0_salt);
+        self.client_counter = 1;
+        self.server_counter = 1;
+        self.replay_highest = 0;
+        self.replay_window.iter_mut().for_each(|w| *w = 0);
+        Ok(())
+    }
+}
+
 impl AttestSession {
     /// Create a new session from `AtHS` results.
     ///
@@ -835,5 +885,56 @@ mod tests {
         let durable = sess.export_durable();
         let restored = AttestSession::from_durable(&durable);
         assert_eq!(orig_id, restored.id());
+    }
+
+    /// ADR-006 regression: a 0-RTT flight gets fresh keys (never the
+    /// ticket's original keys), counters restarting at 1, an empty replay
+    /// window and its own deterministic `AtbId`.
+    #[test]
+    fn begin_rtt0_derives_fresh_state_and_distinct_id() {
+        let sess = AttestSession::new(
+            AtbId::new(),
+            CipherSuite::X25519MlKem768Aes256GcmSha384,
+            ProtocolVersion::V2,
+            dummy_keys(),
+            Instant::now() + std::time::Duration::from_secs(3600),
+            ReplayStrategy::default(),
+            None,
+        );
+        // Advance the live session so the snapshot has used counters.
+        for _ in 0..3 {
+            sess.with_keys_for_next_trr(|_, _| Ok::<(), ()>(()))
+                .unwrap()
+                .unwrap();
+            sess.with_keys_for_trs(|_, _| ()).unwrap();
+        }
+        let parent = sess.export_durable();
+        let original_key = parent.keys.unseal().server_write_key.clone();
+        let salt = [7u8; 16];
+
+        let mut a = sess.export_durable();
+        a.begin_rtt0(&salt).unwrap();
+        let mut b = sess.export_durable();
+        b.begin_rtt0(&salt).unwrap();
+        let mut c = sess.export_durable();
+        c.begin_rtt0(&[8u8; 16]).unwrap();
+
+        assert_ne!(a.keys.unseal().server_write_key, original_key);
+        assert_eq!((a.client_counter, a.server_counter), (1, 1));
+        assert_eq!(a.replay_highest, 0);
+        assert!(a.replay_window.iter().all(|w| *w == 0));
+        assert_ne!(a.id, parent.id);
+        // Both peers agree on keys and id for one salt; salts separate flights.
+        assert_eq!(a.id, b.id);
+        assert_eq!(
+            a.keys.unseal().client_write_key,
+            b.keys.unseal().client_write_key
+        );
+        assert_ne!(a.id, c.id);
+        assert_ne!(
+            a.keys.unseal().client_write_key,
+            c.keys.unseal().client_write_key
+        );
+        assert_eq!(a.id, rtt0_atb_id(&parent.id, &salt));
     }
 }

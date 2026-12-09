@@ -25,6 +25,37 @@ type HmacSha384 = Hmac<Sha384>;
 
 use crate::builder::OpenHttpaClientBuilder;
 
+/// Cipher suites this client offers (and therefore accepts) in `AtHS`.
+const OFFERED_SUITES: &[CipherSuite] = &[CipherSuite::X25519MlKem768Aes256GcmSha384];
+/// Protocol versions this client offers (and therefore accepts) in `AtHS`.
+const OFFERED_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V2];
+
+/// VV-06: the server's `AtHS` parameters must be exactly what this client
+/// offered; never substitute defaults (a short random used to become zeros).
+fn validate_server_params(
+    resp_hdrs: &openhttpa_headers::attest_headers::AtHsResponseHeaders,
+) -> Result<[u8; 32], ClientError> {
+    let server_random: [u8; 32] = resp_hdrs.random.as_slice().try_into().map_err(|_| {
+        ClientError::Handshake(format!(
+            "server random must be 32 bytes, got {}",
+            resp_hdrs.random.len()
+        ))
+    })?;
+    if !OFFERED_SUITES.contains(&resp_hdrs.cipher_suite) {
+        return Err(ClientError::Handshake(format!(
+            "server selected cipher suite {} that was not offered",
+            resp_hdrs.cipher_suite
+        )));
+    }
+    if !OFFERED_VERSIONS.contains(&resp_hdrs.version) {
+        return Err(ClientError::Handshake(
+            "server selected a protocol version that was not offered".to_owned(),
+        ));
+    }
+
+    Ok(server_random)
+}
+
 /// Returns the authority component of `uri` with the default port stripped,
 /// matching what an HTTP client library sends in the `Host` header (RFC 7230 §5.4).
 ///
@@ -208,10 +239,7 @@ impl OpenHttpaClient {
             serde_json::from_slice(&resp_hdrs.key_share_json)
                 .map_err(|e| ClientError::Handshake(format!("invalid server key share: {e}")))?;
 
-        let mut server_random = [0u8; 32];
-        if resp_hdrs.random.len() >= 32 {
-            server_random.copy_from_slice(&resp_hdrs.random[..32]);
-        }
+        let server_random = validate_server_params(&resp_hdrs)?;
 
         // 5. Compute transcript hash (M-01).
         // Must match AtHsExecutor::execute_server: canonical length-prefixed fields.
@@ -428,9 +456,9 @@ impl OpenHttpaClient {
         challenge: Option<Vec<u8>>,
     ) -> Result<openhttpa_transport::connection::TransportResponse, ClientError> {
         let req_headers = openhttpa_headers::attest_headers::AtHsRequestHeaders {
-            cipher_suites: vec![CipherSuite::X25519MlKem768Aes256GcmSha384],
+            cipher_suites: OFFERED_SUITES.to_vec(),
             random: client_random.to_vec(),
-            versions: vec![ProtocolVersion::V2],
+            versions: OFFERED_VERSIONS.to_vec(),
             key_shares_json: client_share_bytes.to_vec(),
             date: chrono::Utc::now().to_rfc3339(),
             base_creation: openhttpa_proto::AtbCreation::New,
@@ -584,6 +612,7 @@ impl OpenHttpaClient {
             ahl_authority(&full_uri),
             b"", // Empty initial body for header binding
             &aad,
+            None,
             None,
         )?;
 
@@ -773,6 +802,21 @@ impl OpenHttpaClient {
         body: &[u8],
         extra_headers: Option<http::HeaderMap>,
     ) -> Result<Vec<u8>, ClientError> {
+        self.send_trusted(session, method, path, body, extra_headers, None)
+            .await
+    }
+
+    /// Seal, send and unseal one trusted request. `rtt0_salt` is `Some` for a
+    /// 0-RTT flight and is carried in the `Attest-Ticket` header (ADR-006).
+    async fn send_trusted(
+        &self,
+        session: &AttestSession,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        extra_headers: Option<http::HeaderMap>,
+        rtt0_salt: Option<[u8; 16]>,
+    ) -> Result<Vec<u8>, ClientError> {
         if !session.is_alive() {
             return Err(ClientError::NotAttested);
         }
@@ -809,6 +853,7 @@ impl OpenHttpaClient {
             body,
             &aad,
             extra_headers.as_ref(),
+            rtt0_salt,
         )?;
         let (mut headers, encrypted_body, _nonce) = (headers, encrypted_body, 0u64);
         headers.insert(
@@ -854,62 +899,70 @@ impl OpenHttpaClient {
 
     /// Send a 0-RTT trusted request using a resumption ticket.
     ///
-    /// ## 0-RTT Key Schedule (SA-05 Hardening)
+    /// ## 0-RTT Key Schedule (SA-05, ADR-006)
     ///
-    /// Derives fresh keys from the ticket's master secret and a random 16-byte salt,
-    /// ensuring forward secrecy for the 0-RTT flight.
+    /// `resumed` is the session during which `ticket` was issued. The flight's
+    /// keys are `derive_0rtt(resumption_master_secret, salt)` for a fresh random
+    /// 16-byte salt sent in the `Attest-Ticket` header; the resumption master
+    /// secret never leaves the two endpoints (the ticket is opaque to the
+    /// client and travels in clear). Counters restart at 1 under the fresh keys.
+    ///
+    /// 0-RTT data is replayable at the transport level, so only safe methods
+    /// are allowed (the server answers others with `425 Too Early`), and each
+    /// ticket is single-use.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Handshake`] as this is a placeholder implementation.
-    #[instrument(skip(self, ticket, body))]
+    /// Returns [`ClientError::Handshake`] if the ticket is not 0-RTT eligible,
+    /// the method is not safe, or key derivation fails, and any error of
+    /// [`Self::trusted_request_ext`].
+    #[instrument(skip(self, resumed, ticket, body))]
     pub async fn trusted_request_0rtt(
         &self,
+        resumed: &AttestSession,
         ticket: &openhttpa_proto::types::SessionTicket,
         method: &str,
         path: &str,
         body: &[u8],
     ) -> Result<Vec<u8>, ClientError> {
-        let _transport = self
-            .transport
-            .as_ref()
-            .ok_or_else(|| ClientError::Transport("No transport configured".to_string()))?;
+        if !ticket.rtt0_eligible {
+            return Err(ClientError::Handshake(
+                "ticket is not eligible for 0-RTT".to_owned(),
+            ));
+        }
+        let m = http::Method::from_bytes(method.as_bytes())
+            .map_err(|e| ClientError::Handshake(format!("invalid HTTP method '{method}': {e}")))?;
+        if !m.is_safe() {
+            // Refuse before anything is sealed or sent: replayable 0-RTT data
+            // must not carry state-changing requests.
+            return Err(ClientError::Handshake(format!(
+                "0-RTT is only permitted for safe methods, not {method}"
+            )));
+        }
 
-        // 1. Unseal the ticket locally (the client owns the ticket secrets)
-        // For this demo/placeholder, we derive a mock resumption secret from the ticket bytes.
-        let mut hasher = sha2::Sha384::new();
-        hasher.update(&ticket.ticket);
-        let mock_resumption_secret: [u8; 48] = hasher.finalize().into();
-
-        // 2. Generate a random 16-byte salt for forward secrecy of the 0-RTT flight
         let mut rtt0_salt = [0u8; 16];
         let rng = openhttpa_crypto::rand::SystemRandom::new();
         openhttpa_crypto::rand::SecureRandom::fill(&rng, &mut rtt0_salt)
             .map_err(|_| ClientError::Handshake("RNG failure".to_owned()))?;
 
-        // 3. Derive 0-RTT session keys
-        let session_keys = openhttpa_core::handshake::SessionKeys::derive_0rtt(
-            &mock_resumption_secret,
-            &rtt0_salt,
-        )
-        .map_err(|e| ClientError::Handshake(format!("key derivation failed: {e}")))?;
+        let mut state = resumed.export_durable();
+        state
+            .begin_rtt0(&rtt0_salt)
+            .map_err(|e| ClientError::Handshake(format!("key derivation failed: {e}")))?;
+        let session = AttestSession::from_durable(&state);
 
-        // 4. Create a temporary AttestSession for the 0-RTT flight
-        let session = AttestSession::new(
-            openhttpa_proto::AtbId::new(),
-            ticket.cipher_suite,
-            openhttpa_proto::ProtocolVersion::V2,
-            session_keys,
-            std::time::Instant::now() + std::time::Duration::from_secs(u64::from(ticket.lifetime)),
-            openhttpa_core::ReplayStrategy::default(),
-            None,
+        let mut extra = http::HeaderMap::new();
+        extra.insert(
+            &*openhttpa_headers::HDR_ATTEST_TICKET_RESUMPTION,
+            http::HeaderValue::from_str(&hex::encode(&ticket.ticket))
+                .map_err(|e| ClientError::Handshake(format!("invalid ticket header: {e}")))?,
         );
-
-        // 5. Send the trusted request
-        self.trusted_request_ext(&session, method, path, body, None)
+        self.send_trusted(&session, method, path, body, Some(extra), Some(rtt0_salt))
             .await
     }
 
+    // Private plumbing shared by the 1-RTT, streaming and 0-RTT paths.
+    #[allow(clippy::too_many_arguments)]
     fn seal_request_body(
         session: &AttestSession,
         method: &str,
@@ -919,6 +972,7 @@ impl OpenHttpaClient {
         body: &[u8],
         aad: &[u8],
         extra_headers: Option<&http::HeaderMap>,
+        rtt0_salt: Option<[u8; 16]>,
     ) -> Result<(http::HeaderMap, Vec<u8>, u64), ClientError> {
         let base_id = session.state().id;
 
@@ -967,7 +1021,7 @@ impl OpenHttpaClient {
 
                 hdrs.insert(
                     &*HDR_ATTEST_TICKET,
-                    openhttpa_headers::encode_attest_ticket(counter, &mac, None),
+                    openhttpa_headers::encode_attest_ticket(counter, &mac, rtt0_salt),
                 );
 
                 Ok::<(_, _, _), ClientError>((hdrs, data, counter))
@@ -1093,6 +1147,38 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VV-06 regression: only offered parameters and a full 32-byte random.
+    #[test]
+    #[allow(deprecated)]
+    fn server_params_must_match_the_offer() {
+        let ok = openhttpa_headers::attest_headers::AtHsResponseHeaders {
+            cipher_suite: CipherSuite::X25519MlKem768Aes256GcmSha384,
+            random: vec![0xcd; 32],
+            key_share_json: b"{}".to_vec(),
+            base_id: openhttpa_proto::AtbId::new(),
+            version: ProtocolVersion::V2,
+            expires_secs: 60,
+            quotes: vec![],
+            secrets: vec![],
+            cargo: None,
+            ticket_resumption: None,
+            server_signatures: vec![],
+            zk_proof: None,
+        };
+        assert_eq!(validate_server_params(&ok).unwrap(), [0xcd; 32]);
+        for bad_random in [vec![], vec![1; 31], vec![1; 33]] {
+            let mut r = ok.clone();
+            r.random = bad_random;
+            assert!(validate_server_params(&r).is_err());
+        }
+        let mut r = ok.clone();
+        r.cipher_suite = CipherSuite::X25519Aes256GcmSha384;
+        assert!(validate_server_params(&r).is_err());
+        let mut r = ok;
+        r.version = ProtocolVersion::V1;
+        assert!(validate_server_params(&r).is_err());
+    }
 
     struct DummyTransport;
     impl openhttpa_transport::connection::AttestTransport for DummyTransport {

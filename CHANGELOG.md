@@ -11,6 +11,40 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+- **Formal V&V audit 2026-12-09 (VV-01 … VV-08):**
+  - **⚠️ BREAKING (ADR-006, VV-08): 0-RTT flights use salted fresh keys, fresh counters and their
+    own `AtbId`.** `Rtt0ResumptionMiddleware` restored a ticket's original keys and counters when no
+    salt was sent, reusing AES-GCM nonces already used by the live session; it now requires the
+    salt and both peers derive the flight via `DurableSessionState::begin_rtt0`.
+    `HttpaClient::trusted_request_0rtt` derived its keys from `SHA-384(ticket)` (public) and could
+    not interoperate; it now takes the parent session, uses its resumption master secret, sends the
+    ticket and salt, and refuses unsafe methods. Tickets are single-use by ticket digest.
+  - **VV-01**: `LocalReplayGuard::check_and_accept` checked the overlap and active Bloom filters
+    under separate locks, so a replay racing `rotate()` could be accepted twice; both filters now sit
+    behind one lock. `accept()` inserted the bare nonce while `check()` looked up `key ‖ 0x00 ‖ nonce`,
+    so nonces committed via `accept()` were never detected; all operations share one encoder.
+  - **VV-02**: the rotation guidance ("every `ttl / 2`") re-opened the replay window for still-valid
+    tickets; the interval must be at least the ticket lifetime (documented on `LocalReplayGuard`).
+  - **VV-05**: `AtbRegistry::insert` counted the replacement of an existing `AtbId` as a new live
+    session, leaking capacity until the registry reported "full".
+  - **VV-06**: the client accepted an `Attest-Random` shorter than 32 bytes (padding with zeros) and
+    did not check that the server's selected suite and version were among those offered.
+  - **VV-03 / VV-04**: `formal/handshake.pv` was vacuous (no role ever reached acceptance) and
+    `formal/replay_guard.pv` could not prove its queries. Both were rewritten; `handshake.pv` now
+    covers AtHS, TrR, ticket issuance and 0-RTT against a harvest-now-decrypt-later quantum
+    adversary, and `formal/check.sh` (used by `make formal`) fails unless every security query is
+    proven and every `sanity_*` reachability query is reachable.
+  - **VV-07**: `formal/handshake.spthy`'s `Perfect_Forward_Secrecy` lemma was weaker than secrecy
+    and `Mutual_Authentication` was false as stated; both are replaced by standard statements.
+    `formal/TAMARIN.md` no longer reports unreproduced results.
+  - **VV-10 (dependencies)**: `serde_json` 1.0.157 (RUSTSEC-2026-0649/0650/0659), `url` 2.5.9
+    (RUSTSEC-2026-0592), un-yanked `serde` 1.0.230 and `pin-project-lite` 0.2.19, `postcard` 1.2.0;
+    `openhttpa-llm` moves to `candle-core` 0.11.1, which drops the vulnerable `zip` 7 (RUSTSEC-2026-0367,
+    -0368, -0369, -0429, -0545, -0546, -0547, -0548). Advisories with no semver-compatible fix
+    (`crypto-bigint` 0.5, `curve25519-dalek` 4 AVX-512, `ruzstd` 0.7) and the unmaintained
+    `chrono`/`chrono-tz`/`unsafe-libyaml` (via `regorus`) are triaged with reasons in
+    `deny.toml` and `.cargo/audit.toml`; `cargo audit` and `cargo deny check` pass.
+
 - **Comprehensive Production-Readiness Security Audit (AUD-01 through AUD-17)**:
   - **Fail-closed attestation & TEE**: `TpmVerifier` now enforces `qudd == report_data` and fails closed on signature errors; `TpmTeeAdapter` fails closed until real `tss-esapi` quoting is wired; `FederatedVerifier` verifies ML-DSA-65 signatures over canonical manifest bytes, deduplicates quorum validators, and forbids `InsecureSkipSignatureCheck` in release builds; `MockTeeProvider` hardware guard now covers `QuoteType::AwsNitro`; `VerificationResult::reject_debug_builds` checks composite `secondary` quotes recursively; `verify_signed_eat` enforces `claims.exp`.
   - **Cryptographic & replay hardening**: `attested_ws_upgrade` derives per-connection HKDF-SHA384 WebSocket subkeys/IVs with a fresh 16-byte CSPRNG `Attest-WS-Salt` to prevent AEAD nonce reuse; `OpenHttpaServerBuilder::new()` generates a CSPRNG default challenge HMAC key instead of `[0u8; 32]`; `NonceManager::next_send_nonce` and `TicketKey::try_next_nonce` use overflow-checked CAS loops; `FileNonceStorage` adds mutex serialization, `sync_all()`, and fail-closed `load()`; `AttestSession::with_keys_for_trr` defers `StrictMonotonic` state commit until after authentication; `Rtt0ResumptionMiddleware` returns `401`/`425` immediately on invalid/replayed tickets and scopes `LocalReplayGuard` keys by `atb_id`; `ReplayGuard` fixes 32-bit truncation; `hpke` and `ticket` buffers are zeroized; `SessionKeyMaterial` redacts `Debug` output; `OpenHttpaClientBuilder` defaults `strict_attestation` to `true`.

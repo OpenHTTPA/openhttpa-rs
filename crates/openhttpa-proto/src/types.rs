@@ -394,6 +394,14 @@ impl AtbId {
         Self(Uuid::new_v4())
     }
 
+    /// Build an `AtbId` from 16 bytes, e.g. a domain-separated hash output
+    /// (used to name a 0-RTT flight, ADR-006). The RFC 9562 version/variant
+    /// bits are set as for a random (v4) UUID.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(uuid::Builder::from_random_bytes(bytes).into_uuid())
+    }
+
     /// Return the inner UUID.
     #[must_use]
     pub const fn as_uuid(&self) -> Uuid {
