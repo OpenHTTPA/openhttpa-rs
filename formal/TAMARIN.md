@@ -20,7 +20,10 @@ mean what their names claim (see the header of the lemma block in the model):
   without which the lemma is false.
 
 Tamarin was not available in the audit environment, so these lemmas have not
-yet been re-proven. Until a run is recorded here, rely on the ProVerif results
+yet been re-proven. **Audit disposition (2026-12-09, accepted by the
+maintainer):** ProVerif is the proof of record for the handshake, TrR and
+0-RTT; this Tamarin model is secondary and stays pending until
+`make formal-tamarin` is run and its results are recorded here. Until a run is recorded here, rely on the ProVerif results
 in [PROVERIF.md](PROVERIF.md), which cover the same handshake (and TrR and 0-RTT)
 under a stronger adversary.
 
