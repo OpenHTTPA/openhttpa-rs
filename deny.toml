@@ -12,6 +12,19 @@ targets = [
 #   https://github.com/OPENHTTPA/openhttpa-rs/issues — label: rustsec-advisory
 # Remove each skip entry once risc0 updates its dependency tree.
 ignore = [
+    # VV-10: unmaintained (not vulnerable), reachable only through regorus's
+    # optional `time`/`yaml` features, which back the Rego time.* and yaml.*
+    # builtins that operator policies may use (P-02). Remove once regorus is
+    # upgraded past 0.10 and its replacements are adopted.
+    "RUSTSEC-2026-0543", # chrono: unmaintained (regorus `time`, openhttpa-client date header)
+    "RUSTSEC-2026-0555", # chrono-tz: unmaintained (regorus `time`)
+    "RUSTSEC-2024-0449", # unsafe-libyaml: unmaintained (serde_yaml via regorus `yaml`)
+    # VV-10 (2026-12-09) triage of advisories without a semver-compatible fix. Each is
+    # reachable only through a transitive major version and does not apply as used here.
+    # Remove an entry as soon as the upstream crate moves to the patched major version.
+    "RUSTSEC-2026-0387", # crypto-bigint 0.5 (elliptic-curve 0.13 / alloy): timing; only public-data verification, no secret-key EC ops (aws-lc does those)
+    "RUSTSEC-2026-0620", # curve25519-dalek 4 (hpke 0.13): AVX-512 backend only; it needs nightly + unstable_avx512, never built on the pinned stable toolchain
+    "RUSTSEC-2026-0344", # ruzstd 0.7 (object -> addr2line -> risc0-zkvm guest build): decodes only toolchain-produced debug info, never untrusted input
     "RUSTSEC-2024-0388", # derivative: unmaintained, from ark-relations (risc0) — tracked above
     "RUSTSEC-2024-0436", # paste: unmaintained, from ark-ff (risc0) — tracked above
     # CI-02: RUSTSEC-2025-0055 — tracing-subscriber 0.2 vulnerability (stack
