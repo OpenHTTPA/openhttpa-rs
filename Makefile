@@ -408,7 +408,7 @@ formal: ## Run formal verification models (ProVerif)
 		eval $$(opam env) || true; \
 	fi; \
 	if command -v proverif >/dev/null 2>&1; then \
-		proverif formal/handshake.pv; \
+		formal/check.sh; \
 	else \
 		echo "Error: proverif not found. Please install it via opam."; \
 		exit 1; \
@@ -727,7 +727,7 @@ formal-verify: formal-pv formal-tamarin ## Run all formal proofs
 .PHONY: formal-pv
 formal-pv: ## Run ProVerif symbolic analysis
 	@echo "Running ProVerif... (If not found, try: eval \$$(opam env))"
-	proverif formal/handshake.pv
+	formal/check.sh
 
 # Run Tamarin temporal logic analysis (CLI mode)
 .PHONY: formal-tamarin

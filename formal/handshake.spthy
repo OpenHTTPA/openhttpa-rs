@@ -76,45 +76,31 @@ restriction Equality:
 /* --- Lemmas --- */
 
 /*
- * Security Property Hierarchy
- * ============================
+ * Security Property Hierarchy (VV-07 revision)
+ * ============================================
  *
- * 1. Session_Key_Secrecy (Static Confidentiality)
- *    -----------------------------------------------
- *    Session key k is secret unless a long-term identity was revealed at ANY
- *    time (before or after the session). This is the weakest property — it
- *    corresponds to "honest parties → secret keys".
+ * The previous revision had two lemmas that did not state what their names
+ * claim:
+ *   - "Perfect_Forward_Secrecy" tolerated reveals AFTER acceptance (i < r),
+ *     which is weaker than plain secrecy, not stronger (the SA-06 "fix"
+ *     inverted the condition; Session_Key_Secrecy already held the PFS form);
+ *   - "Mutual_Authentication" claimed that two accepting peers imply no key
+ *     was revealed, which is false (a reveal does not stop honest peers from
+ *     completing a run) and would be refuted with a trivial trace.
+ * The lemmas below are the standard forms.
  *
- * 2. Perfect_Forward_Secrecy (PFS / Ephemeral Safety)
- *    --------------------------------------------------
- *    Session key k is secret even if a long-term identity is revealed AFTER
- *    the session was established (r < i). This holds because k is derived
- *    from ephemeral DH shares that are deleted after the session — the
- *    adversary cannot recompute k from a post-hoc compromise.
- *
- *    The critical difference from Session_Key_Secrecy is the `r < i`
- *    constraint: only a reveal that happened BEFORE Client_Accepts counts
- *    as a break. SA-06 fix: the original Forward_Secrecy lemma lacked
- *    this constraint, making it equivalent to Session_Key_Secrecy.
- *
- * 3. KCI_Resistance (Key Compromise Impersonation Resistance)
- *    ----------------------------------------------------------
- *    Even if the SERVER learns the CLIENT's long-term key before the session,
- *    it cannot forge a session key that the CLIENT accepted. This holds
- *    because k includes the server's own ephemeral DH contribution, which
- *    the server cannot predict (it does not know its own future ephemeral).
- *
- *    In this model, the lemma states: the server cannot have accepted k
- *    unless the client's long-term key was NOT revealed before the session.
- *    A fully general KCI lemma would require modelling the adversary
- *    controlling the server — this lemma captures the essential property
- *    within the current rule set.
- *
- * 4. Mutual_Authentication
- *    -----------------------
- *    If BOTH parties have accepted the same (challenge, key) pair, then
- *    neither long-term key was compromised before the respective acceptance.
- *    This is the two-sided authentication guarantee underpinning SIGMA-I.
+ * 1. Session_Key_Secrecy — k stays secret unless some long-term TEE key is
+ *    revealed at any time.
+ * 2. Perfect_Forward_Secrecy — k stays secret unless a long-term key was
+ *    revealed BEFORE the client accepted (r < i): later reveals of the
+ *    long-term keys cannot recover k, which is derived from ephemeral shares.
+ * 3. Server_Authentication — a client accepts (challenge, k) only if the
+ *    server sent that hello, unless the server key was revealed beforehand.
+ * 4. Client_Authentication_KCI — a server accepts (challenge, k) only if the
+ *    client accepted it, unless the CLIENT key was revealed beforehand; the
+ *    server's own key may be compromised (key-compromise impersonation).
+ * 5. Injective_Agreement — each server acceptance has a distinct, earlier
+ *    client acceptance.
  */
 
 lemma Executability:
@@ -125,62 +111,31 @@ lemma Session_Key_Secrecy:
   all-traces
   "All challenge k #i. Client_Accepts(challenge, k) @ i
     ==> not (Ex #j. K(k) @ j)
-        | (Ex entity #r. Reveal_Identity(entity) @ r & r < i)"
+        | (Ex entity #r. Reveal_Identity(entity) @ r)"
 
-/* SA-06 Fix: Forward Secrecy Lemma (corrected from Session_Key_Secrecy).
- *
- * This lemma captures *forward secrecy*: once a session key k has been
- * accepted by the client at time #i, the key remains secret even if a
- * long-term identity key is revealed at a LATER time #r (i.e. i < r).
- *
- * Contrast with Session_Key_Secrecy above, which allows compromise
- * BEFORE acceptance (r < i). PFS is strictly stronger: it guarantees
- * that post-session reveals cannot retroactively break past sessions
- * because the ephemeral DH/KEM shares used to derive k were deleted
- * after acceptance.
- *
- * Old (INCORRECT — identical to Session_Key_Secrecy):
- *   (Ex entity #r. Reveal_Identity(entity) @ r & r < i)
- *
- * New (CORRECT — only post-acceptance reveals are tolerated):
- *   (Ex entity #r. Reveal_Identity(entity) @ r & i < r)
- */
 lemma Perfect_Forward_Secrecy:
   all-traces
   "All challenge k #i. Client_Accepts(challenge, k) @ i
     ==> not (Ex #j. K(k) @ j)
-        | (Ex entity #r. Reveal_Identity(entity) @ r & i < r)"
+        | (Ex entity #r. Reveal_Identity(entity) @ r & r < i)"
 
-/* KCI Resistance:
- * Even if the client's long-term identity key is compromised before the
- * session, the server cannot have accepted a session key k that the client
- * also accepts — because k depends on an ephemeral server contribution
- * unknown even to the server at the time of client-side computation.
- */
-lemma KCI_Resistance:
+lemma Server_Authentication:
   all-traces
-  "All challenge k #i. Server_Accepts(challenge, k) @ i
-    ==> not (Ex #j. K(k) @ j)
-        | (Ex #r. Reveal_Identity('Client') @ r & r < i)"
+  "All challenge k #i. Client_Accepts(challenge, k) @ i
+    ==> (Ex #j. Server_Sends_SH(challenge, k) @ j & j < i)
+        | (Ex #r. Reveal_Identity('Server') @ r & r < i)"
 
-/* Mutual Authentication:
- * If both Client_Accepts and Server_Accepts agree on the same
- * (challenge, key) pair, then no long-term key was compromised before the
- * respective acceptance event on either side. This captures the SIGMA-I
- * two-sided authentication invariant.
- */
-lemma Mutual_Authentication:
+lemma Client_Authentication_KCI:
   all-traces
-  "All challenge k #i #j.
-      Client_Accepts(challenge, k) @ i &
-      Server_Accepts(challenge, k) @ j
-    ==> (not (Ex #r. Reveal_Identity('Server') @ r & r < i))
-      & (not (Ex #r. Reveal_Identity('Client') @ r & r < j))"
+  "All challenge k #j. Server_Accepts(challenge, k) @ j
+    ==> (Ex #i. Client_Accepts(challenge, k) @ i & i < j)
+        | (Ex #r. Reveal_Identity('Client') @ r & r < j)"
 
 lemma Injective_Agreement:
   all-traces
   "All challenge k #i. Server_Accepts(challenge, k) @ i
     ==> (Ex #j. Client_Accepts(challenge, k) @ j & j < i
-        & not (Ex challenge2 #i2. Server_Accepts(challenge2, k) @ i2 & not(#i2 = #i)))"
+        & not (Ex challenge2 #i2. Server_Accepts(challenge2, k) @ i2 & not(#i2 = #i)))
+        | (Ex #r. Reveal_Identity('Client') @ r & r < i)"
 
 end

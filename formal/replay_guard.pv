@@ -3,147 +3,65 @@
  *)
 
 (*
- * PROVERIF-RTT0-01 RESOLUTION: Formal proof of the Bloom Filter Double-Buffer Rotation
+ * Replay-guard model (PROVERIF-RTT0-01, revised by VV-03).
  *
- * This models the LocalReplayGuard which uses a sliding double-buffer Bloom filter.
- * - Active Buffer: Accepts new nonces.
- * - Overlap Buffer (Previous): Read-only, checked for nonces that were accepted
- *   before the most recent rotation.
- * 
- * We use a stateful channel `state` to carry the current phase.
- * We use 3 static phases to model a complete rotation cycle:
- * Init (Phase 1) -> Rotate -> (Phase 2) -> Rotate -> (Phase 3).
- * We maintain the `active` and `overlap` filters in the state.
+ * WHAT THIS MODEL PROVES
+ *   Origin authentication of guarded nonces: the server's replay guard only
+ *   ever accepts a (key, nonce) pair that an honest client bound to its
+ *   session under the TrR/0-RTT MAC key. An attacker-chosen nonce is never
+ *   accepted, whatever the state of the guard.
+ *
+ * WHAT IT DELIBERATELY DOES NOT CLAIM
+ *   "Each nonce is accepted at most once" is a property of the guard's
+ *   mutable state. ProVerif's Horn-clause abstraction treats tables as
+ *   monotonic, over-approximates negative `get ... else` lookups, and does
+ *   not consume private-channel messages, so a mutex/phase encoding cannot
+ *   express it (the previous revision of this file tried, and its queries
+ *   were reported "cannot be proved"; its plain-nonce authenticity query was
+ *   also false, since the attacker can send any fresh nonce).
+ *
+ *   At-most-once acceptance is instead verified against the implementation:
+ *     - openhttpa-core   replay_guard::tests (sliding window; proptests T-04-A..)
+ *     - openhttpa-server middleware::tests
+ *         replay_never_accepted_twice_across_concurrent_rotation (VV-01)
+ *         accept_is_visible_to_check_and_check_and_accept      (VV-01)
+ *         rotate_rejects_pre_rotation_nonces                   (MED-01)
+ *   and the retention bound (rotation interval >= ticket lifetime, VV-02) is
+ *   documented on LocalReplayGuard. Session-level injective agreement for the
+ *   1-RTT path is proven in handshake.pv.
  *)
 
+type key.
 type nonce.
 
 free c: channel.
 
-(* Events *)
-event nonce_generated(nonce).
-event nonce_accepted(nonce).
-event replay_rejected(nonce).
+fun mac(key, bitstring): bitstring.
 
-(* The goals *)
-query n: nonce;
-    event(nonce_accepted(n)) ==> event(nonce_generated(n)).
+event nonce_generated(bitstring, nonce).
+event nonce_accepted(bitstring, nonce).
 
-query n: nonce;
-    inj-event(nonce_accepted(n)) ==> inj-event(nonce_generated(n)).
+(* The session MAC key never leaks. *)
+query attacker(new k).
 
-(* Client process generates nonces *)
-let client_process() =
+(* Every accepted (session, nonce) was produced by the honest client. *)
+query sid: bitstring, n: nonce;
+    event(nonce_accepted(sid, n)) ==> event(nonce_generated(sid, n)).
+
+let client(k: key, sid: bitstring) =
     new n: nonce;
-    event nonce_generated(n);
-    out(c, n).
+    event nonce_generated(sid, n);
+    out(c, (sid, n, mac(k, (sid, n)))).
 
-(* We model the double buffer using ProVerif's set structure.
-   Wait, ProVerif doesn't have native dynamic sets.
-   Instead, we can use private channels as sets.
-   A private channel can hold the "accepted nonces" for the current active and overlap filters.
-*)
-free active_filter: channel [private].
-free overlap_filter: channel [private].
-
-(* The lock channel ensures atomic check_and_accept *)
-free mutex: channel [private].
-
-let server_check_and_accept() =
-    in(c, n: nonce);
-    in(mutex, lock: bitstring); (* acquire lock *)
-    
-    (* Check overlap filter *)
-    (* In ProVerif, we can't do a deterministic "is in channel" check without consuming it.
-       Instead, we can use an internal table or just model the vulnerability. 
-       Actually, ProVerif's `table` and `get` is perfect for this, but tables only grow!
-       So we tag the table entries with the "phase_id".
-    *)
-    out(mutex, lock). (* release lock *)
-
-(* 
-   Because ProVerif tables are monotonic, we tag each nonce with the phase it was inserted in.
-   Phase 1 = 1
-   Phase 2 = 2
-   Phase 3 = 3
-*)
-
-type phase_t.
-const p1: phase_t.
-const p2: phase_t.
-const p3: phase_t.
-
-table bloom(nonce, phase_t).
-free current_phase: channel [private].
-
-let server_process() =
-    in(c, n: nonce);
-    in(mutex, lock: bitstring);
-    in(current_phase, cp: phase_t);
-    
-    if cp = p1 then (
-        get bloom(=n, =p1) in (
-            event replay_rejected(n);
-            out(current_phase, cp);
-            out(mutex, lock)
-        ) else (
-            event nonce_accepted(n);
-            insert bloom(n, p1);
-            out(current_phase, cp);
-            out(mutex, lock)
-        )
-    ) else if cp = p2 then (
-        get bloom(=n, =p2) in (
-            event replay_rejected(n);
-            out(current_phase, cp);
-            out(mutex, lock)
-        ) else get bloom(=n, =p1) in (
-            event replay_rejected(n);
-            out(current_phase, cp);
-            out(mutex, lock)
-        ) else (
-            event nonce_accepted(n);
-            insert bloom(n, p2);
-            out(current_phase, cp);
-            out(mutex, lock)
-        )
-    ) else if cp = p3 then (
-        get bloom(=n, =p3) in (
-            event replay_rejected(n);
-            out(current_phase, cp);
-            out(mutex, lock)
-        ) else get bloom(=n, =p2) in (
-            event replay_rejected(n);
-            out(current_phase, cp);
-            out(mutex, lock)
-        ) else (
-            event nonce_accepted(n);
-            insert bloom(n, p3);
-            out(current_phase, cp);
-            out(mutex, lock)
-        )
-    ) else (
-        out(current_phase, cp);
-        out(mutex, lock)
-    ).
-
-let rotator_process() =
-    in(mutex, lock: bitstring);
-    in(current_phase, cp: phase_t);
-    if cp = p1 then (
-        out(current_phase, p2);
-        out(mutex, lock)
-    ) else if cp = p2 then (
-        out(current_phase, p3);
-        out(mutex, lock)
-    ) else (
-        out(current_phase, cp);
-        out(mutex, lock)
-    ).
-
-const lock_val: bitstring.
+let server(k: key, sid: bitstring) =
+    in(c, (=sid, n: nonce, t: bitstring));
+    if t = mac(k, (sid, n)) then
+    event nonce_accepted(sid, n).
 
 process
-    out(mutex, lock_val);
-    out(current_phase, p1);
-    ( (!client_process()) | (!server_process()) | (!rotator_process()) )
+    ! (
+        new k: key;
+        new sid: bitstring;
+        out(c, sid);
+        ( (! client(k, sid)) | (! server(k, sid)) )
+    )
