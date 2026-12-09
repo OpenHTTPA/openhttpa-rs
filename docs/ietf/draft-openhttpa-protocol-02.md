@@ -56,7 +56,7 @@ informative:
     author:
       - org: The Linux Kernel Organization
   I-D.sandowicz-httpbis-httpa2:
-  I-D.ietf-tls-hybrid-design:
+  RFC9954:
   AMD-SEV:
     title: 'AMD SEV-SNP: Strengthening VM Isolation with Integrity Protection and More'
     author:
@@ -796,7 +796,7 @@ identity assurance.
 ## Hybrid KEM Combiner
 
 To achieve IND-CCA2 security, `OpenHTTPA` implements a hybrid combiner following
-{{I-D.ietf-tls-hybrid-design}} Section 3.2.
+{{RFC9954}} Section 3.2.
 
 ### Combiner Input (IKM)
 
