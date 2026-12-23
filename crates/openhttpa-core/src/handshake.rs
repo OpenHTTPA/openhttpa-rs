@@ -762,7 +762,11 @@ impl AtHsExecutor {
             sha2::Digest::update(&mut hasher, client_binding);
             report_data.copy_from_slice(&hasher.finalize());
 
-            let res = v.verify(quote, &report_data).await.map_err(|e| {
+            // QUDD is not sent on the wire. Fill it from our own transcript, as
+            // the client does; the verifier checks it against the signed data.
+            let mut bound_quote = quote.clone();
+            bound_quote.qudd = bytes::Bytes::copy_from_slice(&report_data);
+            let res = v.verify(&bound_quote, &report_data).await.map_err(|e| {
                 HandshakeError::Attestation(format!("client evidence rejected: {e}"))
             })?;
 
@@ -1167,6 +1171,61 @@ mod tests {
         assert!(
             matches!(result, Err(HandshakeError::Policy(m)) if m.contains("unauthorized hardware model"))
         );
+    }
+
+    /// Quotes lose their QUDD on the wire, and hardware verifiers insist on it.
+    /// Mock verifiers don't, which hid that no real client quote could pass.
+    #[tokio::test]
+    async fn client_quote_is_bound_to_the_transcript_before_verification() {
+        struct NeedsQudd;
+        impl QuoteVerifier for NeedsQudd {
+            fn verify<'a>(
+                &'a self,
+                quote: &'a AttestQuote,
+                report_data: &'a [u8; 64],
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                VerificationResult,
+                                openhttpa_attestation::verifier::VerificationError,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                assert_eq!(quote.qudd.as_ref(), report_data);
+                assert_ne!(report_data, &[0u8; 64]);
+                Box::pin(async { Ok(VerificationResult::default()) })
+            }
+        }
+
+        let (client_share, client_random, client_challenge) = setup_client();
+        let from_wire = AttestQuote {
+            quote_type: openhttpa_proto::QuoteType::Tdx,
+            format: openhttpa_proto::QuoteFormat::default(),
+            raw: bytes::Bytes::from_static(b"quote"),
+            qudd: bytes::Bytes::new(),
+            collateral_uris: vec![],
+        };
+        AtHsExecutor::with_config(vec![], vec![], false, true)
+            .execute_server(
+                &AtHsRequest {
+                    client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
+                    client_versions: &[ProtocolVersion::V2],
+                    client_random: &client_random,
+                    client_challenge: &client_challenge,
+                    client_share: &client_share,
+                    client_quotes: &[from_wire],
+                    atb_ttl_secs: 3600,
+                    provenance: None,
+                },
+                None,
+                Some(&NeedsQudd),
+                None,
+            )
+            .await
+            .expect("wire quote must reach the verifier bound");
     }
 
     /// SA-03 regression: submitting a client TEE quote without providing a
