@@ -2,6 +2,7 @@
 // Copyright 2026 The `OpenHTTPA` Foundation (openhttpa.org)
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(openhttpa_zk_stub)");
     #[cfg(feature = "zk")]
     {
         let skip = std::env::var("OPENHTTPA_SKIP_ZK_BUILD")

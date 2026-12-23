@@ -3,7 +3,7 @@
 
 use crate::{ZkError, ZkInput, ZkOutput};
 
-#[cfg(feature = "zk")]
+#[cfg(all(feature = "zk", not(feature = "mock"), not(openhttpa_zk_stub)))]
 use risc0_zkvm::{ExecutorEnv, default_prover};
 
 #[cfg(feature = "zk")]

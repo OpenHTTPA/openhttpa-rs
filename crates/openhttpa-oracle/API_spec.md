@@ -13,7 +13,7 @@
 
 1. Fetches data from an external Web2 API endpoint (HTTPS-only, hardened HTTP client).
 2. Generates a TEE attestation quote binding the fetched data to the handshake transcript hash, proving the data was retrieved inside a trusted enclave.
-3. Optionally generates a RISC Zero STARK proof (ZK proof) over the fetched data, enabling trustless on-chain verification without exposing TEE-specific quote formats.
+3. Optionally generates a RISC Zero proof that `report_data` binds the fetched data (experimental; it does not verify the TEE quote).
 
 The oracle binary (`openhttpa-oracle`) is a standalone executable that exposes an HTTP endpoint for submitting oracle requests and returning attested, optionally ZK-proven responses.
 
@@ -176,7 +176,7 @@ The oracle binary exposes a minimal HTTP server on a configurable address (defau
 
 - All non-`127.0.0.1` URLs **must** use `https://`. Requests to HTTP endpoints (except localhost) are rejected with `OracleError::TeeError("HTTPS required for non-local URLs")`.
 - The oracle server should be deployed inside a TEE. The output `quote` field proves to callers that the fetch was performed inside a trusted environment.
-- The `zk_receipt` field enables on-chain or off-chain verifiers to confirm the oracle response without trusting any specific TEE platform, using `ZkVerifier::verify(receipt, OPENHTTPA_GUEST_ID)`.
+- The `zk_receipt` field is **not** evidence that the data came from a TEE: the ZK guest does not verify the quote, and `ZkVerifier::verify` rejects such receipts. Verify the `quote` field instead.
 
 ---
 

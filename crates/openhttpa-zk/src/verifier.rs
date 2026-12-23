@@ -10,14 +10,23 @@ pub struct ZkVerifier;
 impl ZkVerifier {
     /// Succinctly verify a ZK receipt.
     ///
+    /// A receipt is accepted only if the guest reports that it verified a TEE
+    /// quote (`ZkOutput::is_valid`). The current guest cannot do that yet, so
+    /// with the `zk` feature every receipt is rejected. Debug builds without
+    /// `zk` accept simulated receipts.
+    ///
     /// # Errors
     /// Returns [`ZkError`] if the receipt is invalid or the journal data is malformed.
     pub fn verify(receipt: &Receipt, expected_transcript: &[u8; 48]) -> Result<ZkOutput, ZkError> {
         // 1. Cryptographic verification of the proof against the circuit ID.
         #[cfg(feature = "zk")]
         {
+            let ctx = risc0_zkvm::VerifierContext::default();
+            // `RISC0_DEV_MODE` makes fake receipts verify; never honour it in release.
+            #[cfg(not(debug_assertions))]
+            let ctx = ctx.with_dev_mode(false);
             receipt
-                .verify(OPENHTTPA_GUEST_ID)
+                .verify_with_context(&ctx, OPENHTTPA_GUEST_ID)
                 .map_err(|e| ZkError::Verification(e.to_string()))?;
         }
         #[cfg(all(not(feature = "zk"), not(debug_assertions)))]
@@ -35,7 +44,7 @@ impl ZkVerifier {
 
         if !output.is_valid {
             return Err(ZkError::Verification(
-                "guest program reported invalid attestation".to_owned(),
+                "guest program did not verify a TEE quote".to_owned(),
             ));
         }
 
@@ -65,6 +74,20 @@ mod tests {
             dcap_collateral: None,
         };
         ZkProver::prove(&input).expect("prove should succeed in non-zk mode")
+    }
+
+    /// What the real guest commits today: the binding holds, no quote verified.
+    #[cfg(not(feature = "zk"))]
+    #[test]
+    fn verify_rejects_a_receipt_without_a_verified_quote() {
+        let transcript = [0xdeu8; 48];
+        let mut receipt = prove_oracle(transcript);
+        let mut output = ZkProver::extract_output(&receipt).unwrap();
+        output.is_valid = false;
+        output.dcap_verified = false;
+        receipt.journal.bytes = postcard::to_allocvec(&output).unwrap();
+        let err = ZkVerifier::verify(&receipt, &transcript).unwrap_err();
+        assert!(err.to_string().contains("did not verify a TEE quote"));
     }
 
     #[test]

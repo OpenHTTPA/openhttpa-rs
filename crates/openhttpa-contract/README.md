@@ -9,11 +9,11 @@ This directory contains the smart contract components for the `OpenHTTPA` protoc
 
 ### 1. EVM Verifier (`src/OpenHttpaVerifier.sol`)
 
-The `OpenHttpaOracleVerifier` contract provides on-chain verification for `OpenHTTPA` Oracle payloads. It validates:
+`OpenHttpaOracleVerifier` is an interface placeholder. **It accepts nothing**: every call reverts with
+`VerificationUnavailable()`. On-chain verification needs either TEE quote verification on-chain or a
+RISC Zero proof from a guest that verified the quote, and neither exists yet.
 
-- **Domain Separation**: Ensures the TEE quote was intended for the `OpenHTTPA` protocol.
-- **Transcript Binding**: Verifies that the TEE quote is mathematically bound to the specific `OpenHTTPA` session transcript hash (SHA-384).
-- **ZK Proofs**: (Optional) Integrates with RISC Zero verifiers to validate Web2 payload integrity.
+Do not use any earlier version. It returned `true` for payloads that anyone could construct.
 
 ### 2. Bitcoin Taproot Scripts (`bitcoin/taproot_template.ts`)
 
@@ -40,4 +40,4 @@ forge fmt
 
 ## Security
 
-These contracts are part of the `OpenHTTPA` high-assurance infrastructure. They enforce strict transcript binding to mitigate replay and man-in-the-middle attacks on the Oracle bridge.
+Verify oracle responses off-chain, by checking the TEE quote with `openhttpa-attestation`.
