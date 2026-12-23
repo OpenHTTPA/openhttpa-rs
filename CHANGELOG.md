@@ -11,10 +11,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
-- **⚠️ BREAKING: `OpenHttpaOracleVerifier.sol` no longer approves payloads.** It checked only field
-  lengths and a prefix, never the quote or the ZK receipt, then emitted `PayloadVerified` and
-  returned `true`, so anyone could forge a verified payload. It now always reverts with
-  `VerificationUnavailable()`, and the event is removed. **Stop relying on any deployed copy.**
+- **⚠️ BREAKING: removed `openhttpa-contract`.** `OpenHttpaOracleVerifier.sol` checked only field
+  lengths and a prefix, never the quote or the ZK receipt, then returned `true`, so anyone could forge
+  a verified payload. On-chain verification is now out of scope. **Stop relying on any deployed copy.**
+- **Client attestation works with real hardware.** The server passed client quotes to the verifier
+  without their report data, so every TDX, SEV-SNP and MAA verifier refused them. Mock verifiers
+  don't check it, which hid the problem. The server now fills it in from its own transcript.
+- **TDX quotes contain the requested report data.** The provider passed hex to a library that expects
+  base64, so quotes were bound to other bytes and verification failed. It now uses the kernel's
+  `configfs-tsm` interface, which needs Linux 6.7 or later, and the `tdx_attest` dependency is gone.
+  `TdxTeeProvider::derive_key` always reports that TDX has no sealing key.
 - **⚠️ BREAKING: ZK proofs are not accepted as TEE evidence.** The guest committed
   `is_valid = true` without verifying the quote, discarded its one signature check, and took the
   DCAP root certificate and TCB data from the prover. A journal layout mismatch happened to stop
@@ -30,10 +36,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   advertise the classical `X25519_AES256GCM_SHA384`). Clients that offer only classical suites, or
   that offer the P-384 suite with an X25519 key share, are refused. Transcript layout, combiner
   and key schedule are unchanged, and so is the default suite.
-- **Encrypted Hello fails closed.** The server decrypted `Attest-Encrypted-Hello`, discarded its
-  inner headers and continued on the plaintext outer ones; malformed values were treated as absent.
-  Both are now rejected with `400`. Cover-traffic probes still work. README, SECURITY.md, the
-  privacy assessment and the roadmap no longer claim that handshake metadata is concealed.
+- **⚠️ BREAKING (ADR-007): removed Encrypted Hello.** It never hid anything: no client sent it, its key
+  could not be authenticated, and the server discarded the inner headers. `Attest-Encrypted-Hello`,
+  `EncryptedHelloPayload`, `openhttpa_crypto::hpke` and `with_hpke_key` are gone. Transcript and key
+  schedule are unchanged. The docs now say who can see handshake metadata.
+- **⚠️ BREAKING: removed `TpmVerifier`.** It fetched the key that signs a quote from a URL named in
+  that quote and never authenticated the key. No provider could produce such quotes. A `Tpm` quote
+  now has no verifier and is refused.
+- `openhttpa-ingress` is documented as an experimental skeleton. Its handshake response carries
+  neither the server's key share nor its evidence, so no client can complete a session with it.
+- The release workflow runs only for version tags. It ran for every tag starting with `v`, so pushing
+  an audit tag such as `vv-2026-12-22` would have published packages.
 - Updated Next.js to 16.5.3 in the agent demo; 16.4.0 had critical remote code execution
   advisories (GHSA-2464-fhr4-w9xw, GHSA-673q-mjm6-r5xr).
 - Updated `ark-crypto-primitives` to 0.5.1 (RUSTSEC-2026-0664, reached through `risc0-groth16`).
@@ -305,6 +318,8 @@ is still allowed (for unauthenticated modes).
   MSRV and than `cargo-chef` needs. `deploy/tee-ingress` moves from Debian bullseye to bookworm.
 - The agent demo no longer claims that it verified the server's TEE. It waited one second and logged
   "verified against Intel PCK" for a mock quote; it now says that the quote is simulated and unchecked.
+- `tests/integration/tests/tee_hardware.rs`: quote, tamper and mutual handshake tests for a real TDX or
+  SEV-SNP guest (feature `tee-hardware`, ignored by default).
 - Browser tests: the 0-RTT test sends the salt that ADR-006 requires, and also checks that a missing
   salt and a reused ticket are refused.
 - The demo no longer shows "Hardware Verified" when it runs on mock attestation: `/api/status` and

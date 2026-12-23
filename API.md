@@ -53,6 +53,12 @@ The AtHS establishes a session between a client and a TEE-based server.
 - `Attest-Expires`: Session TTL in seconds.
 - `Attest-Ticket-Resumption`: Opaque encrypted ticket for session resumption (Phase 5).
 
+#### Visibility
+
+Handshake headers are readable by whoever terminates the outer TLS connection. They carry no secrets
+or application data. `Attest-Encrypted-Hello` was removed and has no meaning
+([ADR-007](docs/adr/ADR-007-encrypted-hello.md)).
+
 ### Phase 3: Attest Secret Provisioning (`AtSP`)
 
 Optional phase to deliver long-term secrets to the client inside the established session.
