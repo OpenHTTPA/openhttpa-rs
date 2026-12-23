@@ -33,6 +33,10 @@ export RISC0_SKIP_BUILD_KERNELS := 1
 # On non-hardware runners, we provide a dummy export path to allow compilation
 export OPTEE_CLIENT_EXPORT ?= /tmp
 
+# Opt-in openhttpa-server subsystems. The workspace build leaves them off, so
+# `clippy` and `test` cover them in a separate step.
+SERVER_OPT_IN_FEATURES := fabric,mesh,a2a
+
 # Paths and Commands
 DEMO_DIR := demo/multiparty-webapp
 DEMO_MAKE := $(MAKE) -C $(DEMO_DIR)
@@ -239,6 +243,7 @@ build-release: ## Build all Rust crates (release)
 .PHONY: test
 test: ## Run all Rust tests (debug)
 	+RISC0_SKIP_BUILD_KERNELS=$(RISC0_SKIP_BUILD_KERNELS) cargo test --workspace --features $(FEATURES)
+	+RISC0_SKIP_BUILD_KERNELS=$(RISC0_SKIP_BUILD_KERNELS) cargo test -p openhttpa-server --features $(SERVER_OPT_IN_FEATURES)
 
 .PHONY: test-release
 test-release: ## Run all Rust tests (release)
@@ -273,6 +278,7 @@ check-examples: ## Verify all examples compile
 clippy: ## Run clippy lints (all features)
 	@mkdir -p /tmp/usr/lib
 	+OPENHTTPA_SKIP_ZK_BUILD=$(OPENHTTPA_SKIP_ZK_BUILD) RISC0_SKIP_BUILD=1 RISC0_SKIP_BUILD_KERNELS=1 rustup run stable cargo clippy --workspace --all-targets $(CLIPPY_FEATURES) -- -D warnings
+	+OPENHTTPA_SKIP_ZK_BUILD=$(OPENHTTPA_SKIP_ZK_BUILD) RISC0_SKIP_BUILD=1 RISC0_SKIP_BUILD_KERNELS=1 rustup run stable cargo clippy -p openhttpa-server --all-targets --features $(SERVER_OPT_IN_FEATURES) -- -D warnings
 
 node_modules: package.json pnpm-lock.yaml ## Ensure Node.js dependencies are installed
 	pnpm install

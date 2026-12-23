@@ -797,7 +797,12 @@ impl AtHsRequestHeaders {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
 
-        let encrypted_hello = decode_bytes_sfv(map, &HDR_ATTEST_ENCRYPTED_HELLO).ok();
+        // Present but malformed is an error, never "absent": the client asked
+        // for protection it would not get.
+        let encrypted_hello = map
+            .contains_key(&*HDR_ATTEST_ENCRYPTED_HELLO)
+            .then(|| decode_bytes_sfv(map, &HDR_ATTEST_ENCRYPTED_HELLO))
+            .transpose()?;
 
         Ok(Self {
             cipher_suites,

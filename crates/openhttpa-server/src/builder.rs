@@ -228,6 +228,10 @@ impl OpenHttpaServerBuilder {
             .executor
             .unwrap_or_else(|| Arc::new(AtHsExecutor::new(vec![], vec![])));
 
+        // Advertise exactly what the executor negotiates.
+        let cipher_suites = executor.supported_suites().to_vec();
+        let versions = executor.supported_versions().to_vec();
+
         let state = Arc::new(AtHsHandlerState {
             executor,
             registry: self.registry.clone(),
@@ -253,14 +257,8 @@ impl OpenHttpaServerBuilder {
         });
 
         let preflight_state = Arc::new(crate::handlers::PreflightHandlerState {
-            cipher_suites: vec![
-                openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384,
-                openhttpa_proto::CipherSuite::X25519Aes256GcmSha384,
-            ],
-            versions: vec![
-                openhttpa_proto::ProtocolVersion::V2,
-                openhttpa_proto::ProtocolVersion::V1,
-            ],
+            cipher_suites,
+            versions,
             challenge_key: self.challenge_key,
             oblivious_supported: false,
         });
@@ -291,7 +289,8 @@ impl OpenHttpaServerBuilder {
     /// Only available when the `fabric`, `mesh`, and `a2a` Cargo features are all enabled.
     ///
     /// # Panics
-    /// Panics if `fabric_config`, `tee_provider` or `verifier` is not set. The
+    /// Panics if `fabric_config`, `tee_provider` or `verifier` is not set, or if
+    /// the fabric endpoint is not a valid URI. The
     /// mesh and its A2A client verify peer quotes with that verifier; there is
     /// no mock fallback.
     #[cfg(all(feature = "fabric", feature = "mesh", feature = "a2a"))]
@@ -306,13 +305,15 @@ impl OpenHttpaServerBuilder {
             .clone()
             .expect("verifier must be set via with_verifier");
 
+        let endpoint_uri: axum::http::Uri = endpoint
+            .parse()
+            .expect("fabric endpoint must be a valid URI");
+
         let transport = Arc::new(openhttpa_transport::h2_adapter::H2Transport::new(
-            endpoint.parse().unwrap(),
+            endpoint_uri.clone(),
         ));
         let policy_engine: Arc<dyn openhttpa_mesh::policy::PolicyEngine> =
-            if let Some(engine) = self.policy_engine.clone() {
-                engine
-            } else {
+            self.policy_engine.clone().unwrap_or_else(|| {
                 #[cfg(not(debug_assertions))]
                 panic!(
                     "OpenHttpaServerBuilder::build_fabric() requires an explicit PolicyEngine \
@@ -327,13 +328,13 @@ impl OpenHttpaServerBuilder {
                     );
                     Arc::new(openhttpa_mesh::policy::RegoPolicyEngine::permissive())
                 }
-            };
+            });
         let agent_registry = Arc::new(openhttpa_mesh::registry::MockRegistry::new());
 
         let agent_node = openhttpa_mesh::AgentNode::new(
             name,
             caps,
-            endpoint.clone(),
+            endpoint,
             agent_registry,
             tee_provider.clone(),
             verifier.clone(),
@@ -344,7 +345,7 @@ impl OpenHttpaServerBuilder {
 
         // We use A2AAgent for A2A communication, which ReplicationManager needs.
         let a2a_client = openhttpa_client::OpenHttpaClient::builder()
-            .server_uri(endpoint.parse().unwrap())
+            .server_uri(endpoint_uri)
             .tee_provider(tee_provider.clone())
             .verifier(verifier.clone())
             .build();
