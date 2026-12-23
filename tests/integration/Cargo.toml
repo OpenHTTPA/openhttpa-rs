@@ -4,6 +4,16 @@ version.workspace = true
 edition.workspace = true
 publish = false
 license.workspace = true
+
+[features]
+# Tests that need a real TDX or SEV-SNP guest (tests/tee_hardware.rs).
+tee-hardware = [
+    "openhttpa-tee/tdx",
+    "openhttpa-tee/sev_snp",
+    "openhttpa-attestation/tdx_dcap",
+    "openhttpa-attestation/amd_snp",
+]
+
 [dev-dependencies]
 openhttpa-core = { workspace = true }
 openhttpa-server = { workspace = true }
