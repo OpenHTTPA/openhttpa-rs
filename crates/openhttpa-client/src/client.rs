@@ -25,8 +25,6 @@ type HmacSha384 = Hmac<Sha384>;
 
 use crate::builder::OpenHttpaClientBuilder;
 
-/// Cipher suites this client offers (and therefore accepts) in `AtHS`.
-const OFFERED_SUITES: &[CipherSuite] = &[CipherSuite::X25519MlKem768Aes256GcmSha384];
 /// Protocol versions this client offers (and therefore accepts) in `AtHS`.
 const OFFERED_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V2];
 
@@ -34,6 +32,7 @@ const OFFERED_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V2];
 /// offered; never substitute defaults (a short random used to become zeros).
 fn validate_server_params(
     resp_hdrs: &openhttpa_headers::attest_headers::AtHsResponseHeaders,
+    offered_suite: CipherSuite,
 ) -> Result<[u8; 32], ClientError> {
     let server_random: [u8; 32] = resp_hdrs.random.as_slice().try_into().map_err(|_| {
         ClientError::Handshake(format!(
@@ -41,7 +40,7 @@ fn validate_server_params(
             resp_hdrs.random.len()
         ))
     })?;
-    if !OFFERED_SUITES.contains(&resp_hdrs.cipher_suite) {
+    if resp_hdrs.cipher_suite != offered_suite {
         return Err(ClientError::Handshake(format!(
             "server selected cipher suite {} that was not offered",
             resp_hdrs.cipher_suite
@@ -112,40 +111,19 @@ pub enum ClientError {
 #[allow(dead_code)]
 #[derive(Clone)]
 pub struct OpenHttpaClient {
-    server_uri: Uri,
-    tee_provider: Arc<dyn TeeProvider>,
-    verifier: Arc<dyn QuoteVerifier>,
-    transport: Option<Arc<dyn AttestTransport>>,
-    strict_attestation: bool,
-    require_preflight: bool,
-    server_identity_pub: Option<Vec<u8>>,
+    pub(crate) server_uri: Uri,
+    pub(crate) tee_provider: Arc<dyn TeeProvider>,
+    pub(crate) verifier: Arc<dyn QuoteVerifier>,
+    pub(crate) transport: Option<Arc<dyn AttestTransport>>,
+    pub(crate) strict_attestation: bool,
+    pub(crate) require_preflight: bool,
+    pub(crate) server_identity_pub: Option<Vec<u8>>,
+    pub(crate) cipher_suite: CipherSuite,
     /// Maximum bytes to buffer for non-streaming response bodies.
-    max_response_size: usize,
+    pub(crate) max_response_size: usize,
 }
 
 impl OpenHttpaClient {
-    pub(crate) fn new(
-        server_uri: Uri,
-        tee_provider: Arc<dyn TeeProvider>,
-        verifier: Arc<dyn QuoteVerifier>,
-        transport: Option<Arc<dyn AttestTransport>>,
-        strict_attestation: bool,
-        require_preflight: bool,
-        server_identity_pub: Option<Vec<u8>>,
-        max_response_size: usize,
-    ) -> Self {
-        Self {
-            server_uri,
-            tee_provider,
-            verifier,
-            transport,
-            strict_attestation,
-            require_preflight,
-            server_identity_pub,
-            max_response_size,
-        }
-    }
-
     /// Set attestation strictness.
     #[must_use]
     pub const fn strict_attestation(mut self, s: bool) -> Self {
@@ -187,8 +165,8 @@ impl OpenHttpaClient {
         };
 
         // 2. Generate client parameters.
-        let client_kem =
-            HybridKemPair::generate().map_err(|e| ClientError::Handshake(e.to_string()))?;
+        let client_kem = HybridKemPair::generate_for(self.cipher_suite)
+            .map_err(|e| ClientError::Handshake(e.to_string()))?;
         let client_pub_share = client_kem.public_key_share();
 
         // O-03: Unified entropy generation via aws-lc-rs SystemRandom.
@@ -239,7 +217,7 @@ impl OpenHttpaClient {
             serde_json::from_slice(&resp_hdrs.key_share_json)
                 .map_err(|e| ClientError::Handshake(format!("invalid server key share: {e}")))?;
 
-        let server_random = validate_server_params(&resp_hdrs)?;
+        let server_random = validate_server_params(&resp_hdrs, self.cipher_suite)?;
 
         // 5. Compute transcript hash (M-01).
         // Must match AtHsExecutor::execute_server: canonical length-prefixed fields.
@@ -313,7 +291,7 @@ impl OpenHttpaClient {
 
         Ok(AttestSession::new(
             resp_hdrs.base_id,
-            CipherSuite::X25519MlKem768Aes256GcmSha384,
+            self.cipher_suite,
             ProtocolVersion::V2,
             session_keys,
             std::time::Instant::now() + std::time::Duration::from_secs(resp_hdrs.expires_secs),
@@ -456,7 +434,8 @@ impl OpenHttpaClient {
         challenge: Option<Vec<u8>>,
     ) -> Result<openhttpa_transport::connection::TransportResponse, ClientError> {
         let req_headers = openhttpa_headers::attest_headers::AtHsRequestHeaders {
-            cipher_suites: OFFERED_SUITES.to_vec(),
+            // One key share is sent, so only the suite it belongs to is offered.
+            cipher_suites: vec![self.cipher_suite],
             random: client_random.to_vec(),
             versions: OFFERED_VERSIONS.to_vec(),
             key_shares_json: client_share_bytes.to_vec(),
@@ -1152,6 +1131,7 @@ mod tests {
     #[test]
     #[allow(deprecated)]
     fn server_params_must_match_the_offer() {
+        let offered = CipherSuite::X25519MlKem768Aes256GcmSha384;
         let ok = openhttpa_headers::attest_headers::AtHsResponseHeaders {
             cipher_suite: CipherSuite::X25519MlKem768Aes256GcmSha384,
             random: vec![0xcd; 32],
@@ -1166,18 +1146,23 @@ mod tests {
             server_signatures: vec![],
             zk_proof: None,
         };
-        assert_eq!(validate_server_params(&ok).unwrap(), [0xcd; 32]);
+        assert_eq!(validate_server_params(&ok, offered).unwrap(), [0xcd; 32]);
         for bad_random in [vec![], vec![1; 31], vec![1; 33]] {
             let mut r = ok.clone();
             r.random = bad_random;
-            assert!(validate_server_params(&r).is_err());
+            assert!(validate_server_params(&r, offered).is_err());
         }
         let mut r = ok.clone();
-        r.cipher_suite = CipherSuite::X25519Aes256GcmSha384;
-        assert!(validate_server_params(&r).is_err());
+        for other in [
+            CipherSuite::X25519Aes256GcmSha384,
+            CipherSuite::P384MlKem1024Aes256GcmSha384,
+        ] {
+            r.cipher_suite = other;
+            assert!(validate_server_params(&r, offered).is_err());
+        }
         let mut r = ok;
         r.version = ProtocolVersion::V1;
-        assert!(validate_server_params(&r).is_err());
+        assert!(validate_server_params(&r, offered).is_err());
     }
 
     struct DummyTransport;

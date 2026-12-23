@@ -249,8 +249,12 @@ pub struct AtHsExecutor {
 }
 
 impl AtHsExecutor {
-    /// Create a new executor.  If `supported_suites` is empty, all suites are
-    /// accepted.
+    /// Create a new executor.  If `supported_suites` is empty, every suite in
+    /// [`CipherSuite::preferred_list`] is accepted.
+    ///
+    /// Suites this implementation cannot execute are dropped with an error log;
+    /// if none remain, every handshake fails with
+    /// [`HandshakeError::NoCipherSuiteOverlap`].
     #[must_use]
     pub fn new(
         supported_suites: Vec<CipherSuite>,
@@ -305,7 +309,13 @@ impl AtHsExecutor {
         let suites = if supported_suites.is_empty() {
             CipherSuite::preferred_list().to_vec()
         } else {
-            supported_suites
+            let (executable, rejected): (Vec<_>, Vec<_>) = supported_suites
+                .into_iter()
+                .partition(|suite| CipherSuite::preferred_list().contains(suite));
+            for suite in rejected {
+                tracing::error!(%suite, "ignoring configured cipher suite: not implemented by this key exchange");
+            }
+            executable
         };
         let versions = if supported_versions.is_empty() {
             vec![ProtocolVersion::V2, ProtocolVersion::V1]
@@ -323,6 +333,18 @@ impl AtHsExecutor {
             #[cfg(feature = "zk")]
             zk_config: None,
         }
+    }
+
+    /// Suites this executor negotiates, in priority order.
+    #[must_use]
+    pub fn supported_suites(&self) -> &[CipherSuite] {
+        &self.supported_suites
+    }
+
+    /// Protocol versions this executor negotiates, in priority order.
+    #[must_use]
+    pub fn supported_versions(&self) -> &[ProtocolVersion] {
+        &self.supported_versions
     }
 
     /// Require the client to present exactly these quote types, each once.
@@ -496,8 +518,8 @@ impl AtHsExecutor {
         debug!(suite = ?suite, version = ?version, "negotiated parameters");
 
         // Generate server KEM pair.
-        let server_pair =
-            HybridKemPair::generate().map_err(|e| HandshakeError::KeyExchange(e.to_string()))?;
+        let server_pair = HybridKemPair::generate_for(suite)
+            .map_err(|e| HandshakeError::KeyExchange(e.to_string()))?;
         let server_pub_share = server_pair.public_key_share();
 
         // Encapsulate against client's ML-KEM public key.
@@ -882,6 +904,44 @@ mod tests {
         let mut t2 = t;
         t2[0] ^= 1;
         assert!(verify_server_transcript_signature(pk, &t2, sig).is_err());
+    }
+
+    /// A suite the key exchange cannot run must never be negotiated, even when
+    /// both peers ask for it: the session would claim cryptography it lacks.
+    #[tokio::test]
+    #[allow(deprecated)] // S-04: the deprecated suite must be refused too
+    async fn unimplemented_suites_are_never_negotiated() {
+        let (client_share, client_random, client_challenge) = setup_client();
+        for suite in [
+            CipherSuite::X25519Aes256GcmSha384,
+            CipherSuite::P256Aes256GcmSha256,
+            CipherSuite::X25519ChaCha20Poly1305Sha256,
+        ] {
+            for configured in [vec![], vec![suite]] {
+                let executor = AtHsExecutor::new(configured, vec![]);
+                let result = executor
+                    .execute_server(
+                        &AtHsRequest {
+                            client_suites: &[suite],
+                            client_versions: &[ProtocolVersion::V2],
+                            client_random: &client_random,
+                            client_challenge: &client_challenge,
+                            client_share: &client_share,
+                            client_quotes: &[],
+                            atb_ttl_secs: 3600,
+                            provenance: None,
+                        },
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(HandshakeError::NoCipherSuiteOverlap)),
+                    "{suite} must not be negotiable"
+                );
+            }
+        }
     }
 
     #[tokio::test]

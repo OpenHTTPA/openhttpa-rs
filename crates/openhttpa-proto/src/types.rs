@@ -96,8 +96,11 @@ pub enum CipherSuite {
 }
 
 impl CipherSuite {
-    /// Returns a slice of all suites ordered from most preferred to least
-    /// preferred, suitable for inclusion in `Attest-Cipher-Suites`.
+    /// Returns the suites this implementation can execute, ordered from most
+    /// to least preferred, suitable for inclusion in `Attest-Cipher-Suites`.
+    ///
+    /// Every other variant is a registered wire identifier only: the handshake
+    /// has no key exchange for it, so it must never be negotiated.
     #[must_use]
     pub const fn preferred_list() -> &'static [Self] {
         &[
@@ -802,9 +805,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // S-04: the deprecated suite keeps its registered ID
     fn cipher_suite_numeric_ids_unique() {
         // Each cipher suite must have a unique numeric ID.
-        let suites = CipherSuite::preferred_list();
+        let suites = [
+            CipherSuite::X25519MlKem768Aes256GcmSha384,
+            CipherSuite::P384MlKem1024Aes256GcmSha384,
+            CipherSuite::X25519Aes256GcmSha384,
+            CipherSuite::P256Aes256GcmSha256,
+            CipherSuite::X25519ChaCha20Poly1305Sha256,
+        ];
         let ids: Vec<u16> = suites.iter().map(|s| s.numeric_id()).collect();
         let unique: std::collections::HashSet<u16> = ids.iter().copied().collect();
         assert_eq!(
@@ -815,9 +825,13 @@ mod tests {
     }
 
     #[test]
-    fn preferred_list_starts_with_pqc() {
+    fn preferred_list_is_post_quantum_only() {
         let list = CipherSuite::preferred_list();
-        assert!(list[0].is_post_quantum());
+        assert_eq!(
+            list.first(),
+            Some(&CipherSuite::X25519MlKem768Aes256GcmSha384)
+        );
+        assert!(list.iter().all(CipherSuite::is_post_quantum));
     }
 
     #[test]

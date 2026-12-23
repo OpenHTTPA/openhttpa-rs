@@ -72,6 +72,16 @@ async fn echo_handler(
 
 #[tokio::test]
 async fn test_full_handshake_flow_e2e() {
+    full_handshake_flow(openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384).await;
+}
+
+#[tokio::test]
+async fn test_full_handshake_flow_p384_mlkem1024_e2e() {
+    full_handshake_flow(openhttpa_proto::CipherSuite::P384MlKem1024Aes256GcmSha384).await;
+}
+
+/// Preflight → AtHS → TrR against a default server, offering `suite`.
+async fn full_handshake_flow(suite: openhttpa_proto::CipherSuite) {
     let tee_provider = Arc::new(MockTeeProvider::default());
     let verifier = Arc::new(MockVerifier::default());
 
@@ -117,12 +127,16 @@ async fn test_full_handshake_flow_e2e() {
         .verifier(verifier.clone())
         .transport(transport)
         .require_preflight(true)
+        .cipher_suite(suite)
         .build();
 
     // 3. Perform Handshake
     let session = client.attest_handshake().await.expect("Handshake failed");
 
-    // The handshake succeeded and returned an AttestSession.
+    // Both ends must record the suite that actually ran.
+    assert_eq!(session.state().cipher_suite, suite);
+    let server_session = registry.get(&session.state().id).expect("server session");
+    assert_eq!(server_session.state().cipher_suite, suite);
 
     // 4. Perform Trusted Request
     println!("test: sending echo request");

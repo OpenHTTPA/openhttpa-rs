@@ -25,6 +25,7 @@ pub struct OpenHttpaClientBuilder {
     require_preflight: bool,
     oblivious_config: Option<ObliviousConfig>,
     server_identity_pub: Option<Vec<u8>>,
+    cipher_suite: openhttpa_proto::CipherSuite,
     /// Maximum bytes to buffer for a non-streaming response body.
     /// Defaults to [`DEFAULT_MAX_RESPONSE_SIZE`].
     max_response_size: Option<usize>,
@@ -44,6 +45,7 @@ impl Default for OpenHttpaClientBuilder {
             require_preflight: false,
             oblivious_config: None,
             server_identity_pub: None,
+            cipher_suite: openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384,
             max_response_size: None,
         }
     }
@@ -146,6 +148,20 @@ impl OpenHttpaClientBuilder {
         self
     }
 
+    /// Cipher suite to offer in `AtHS`; the handshake fails if the server does
+    /// not support it. Defaults to `X25519_ML_KEM768_AES256GCM_SHA384`; choose
+    /// `P384_ML_KEM1024_AES256GCM_SHA384` for the larger parameter sets.
+    ///
+    /// A suite outside [`CipherSuite::preferred_list`] makes every handshake
+    /// fail before anything is sent.
+    ///
+    /// [`CipherSuite::preferred_list`]: openhttpa_proto::CipherSuite::preferred_list
+    #[must_use]
+    pub const fn cipher_suite(mut self, suite: openhttpa_proto::CipherSuite) -> Self {
+        self.cipher_suite = suite;
+        self
+    }
+
     /// Pin a server ML-DSA public key for post-quantum signature verification.
     #[must_use]
     pub fn server_identity_pub(mut self, pk: Vec<u8>) -> Self {
@@ -244,16 +260,17 @@ impl OpenHttpaClientBuilder {
             transport
         };
 
-        Ok(OpenHttpaClient::new(
-            uri,
+        Ok(OpenHttpaClient {
+            server_uri: uri,
             tee_provider,
             verifier,
-            Some(transport),
-            self.strict_attestation,
-            self.require_preflight,
-            self.server_identity_pub,
-            self.max_response_size.unwrap_or(DEFAULT_MAX_RESPONSE_SIZE),
-        ))
+            transport: Some(transport),
+            strict_attestation: self.strict_attestation,
+            require_preflight: self.require_preflight,
+            server_identity_pub: self.server_identity_pub,
+            cipher_suite: self.cipher_suite,
+            max_response_size: self.max_response_size.unwrap_or(DEFAULT_MAX_RESPONSE_SIZE),
+        })
     }
 }
 

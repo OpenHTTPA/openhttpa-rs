@@ -51,7 +51,8 @@ pub enum PqcError {
 
 // ─── ML-KEM (CRYSTALS-Kyber) ─────────────────────────────────────────────────
 
-/// An ML-KEM-768 key pair for key encapsulation.
+/// An ML-KEM key pair for key encapsulation: ML-KEM-768 unless generated with
+/// [`MlKemPair::generate_1024`].
 ///
 /// The encapsulation key is the "public key" sent to the peer. The
 /// decapsulation key is secret and zeroized on drop.
@@ -88,8 +89,19 @@ impl MlKemPair {
     /// # Errors
     /// Returns [`Err`] if the KEM algorithm is unavailable or key generation fails.
     pub fn generate() -> Result<Self, PqcError> {
-        let kem = oqs::kem::Kem::new(oqs::kem::Algorithm::MlKem768)
-            .map_err(|e| PqcError::KemKeyGen(e.to_string()))?;
+        Self::generate_with(oqs::kem::Algorithm::MlKem768)
+    }
+
+    /// Generate a new ML-KEM-1024 ephemeral key pair.
+    ///
+    /// # Errors
+    /// Returns [`Err`] if the KEM algorithm is unavailable or key generation fails.
+    pub fn generate_1024() -> Result<Self, PqcError> {
+        Self::generate_with(oqs::kem::Algorithm::MlKem1024)
+    }
+
+    fn generate_with(algorithm: oqs::kem::Algorithm) -> Result<Self, PqcError> {
+        let kem = oqs::kem::Kem::new(algorithm).map_err(|e| PqcError::KemKeyGen(e.to_string()))?;
         let (encap_key, decap_key) = kem
             .keypair()
             .map_err(|e| PqcError::KemKeyGen(e.to_string()))?;
