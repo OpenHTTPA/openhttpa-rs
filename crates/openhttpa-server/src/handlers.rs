@@ -29,7 +29,6 @@
 //!     atb_ttl:      Duration::from_secs(3600),
 //!     challenge_key: [0u8; 32].into(),
 //!     identity_key: None,
-//!     hpke_key: None,
 //! });
 //!
 //! let app: Router = Router::new()
@@ -178,8 +177,6 @@ pub struct AtHsHandlerState {
     pub challenge_key: ChallengeKey,
     /// Optional ML-DSA identity key for PQC signatures.
     pub identity_key: Option<Arc<openhttpa_crypto::pqc::MlDsaKeyPair>>,
-    /// Optional ML-KEM key pair for decapsulating Encrypted Client Hello.
-    pub hpke_key: Option<Arc<openhttpa_crypto::pqc::MlKemPair>>,
 }
 
 impl AtHsHandlerState {
@@ -245,79 +242,6 @@ pub async fn aths_handler(
             return (StatusCode::BAD_REQUEST, format!("bad AtHS headers: {e}")).into_response();
         }
     };
-
-    // 1.5 Process Encrypted Client Hello if present
-    let mut is_cover_traffic = false;
-    if let Some(ref eh_payload) = req_headers.encrypted_hello {
-        if let Some(hpke_key) = state.hpke_key.as_ref() {
-            // ML-KEM-768 ciphertext is 1088 bytes. Tag is 16 bytes.
-            if eh_payload.len() < 1088 + 16 {
-                return (StatusCode::BAD_REQUEST, "Encrypted hello payload too short")
-                    .into_response();
-            }
-            let (mlkem_ct, rest) = eh_payload.split_at(1088);
-            let payload_ct = &rest[..rest.len() - 16];
-            let tag = &rest[rest.len() - 16..];
-
-            match openhttpa_crypto::hpke::HpkeServer::open(hpke_key, mlkem_ct, payload_ct, tag) {
-                Ok(decrypted) => {
-                    // Fail closed: continuing on the outer headers would
-                    // silently discard what the client meant to protect.
-                    match serde_json::from_slice::<openhttpa_proto::EncryptedHelloPayload>(
-                        &decrypted,
-                    ) {
-                        Ok(payload) if payload.is_cover_traffic => is_cover_traffic = true,
-                        Ok(_) => {
-                            return (
-                                StatusCode::BAD_REQUEST,
-                                "Encrypted Hello inner headers are not supported by this server",
-                            )
-                                .into_response();
-                        }
-                        Err(_) => {
-                            return (StatusCode::BAD_REQUEST, "Malformed Encrypted Hello payload")
-                                .into_response();
-                        }
-                    }
-                }
-                Err(_) => {
-                    return (StatusCode::BAD_REQUEST, "Failed to decrypt Encrypted Hello")
-                        .into_response();
-                }
-            }
-        } else {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Encrypted Hello not supported by this server",
-            )
-                .into_response();
-        }
-    }
-
-    if is_cover_traffic {
-        // Placeholder response; an observer can tell it from a real handshake.
-        let dummy_resp = AtHsResponseHeaders {
-            cipher_suite: CipherSuite::X25519MlKem768Aes256GcmSha384,
-            random: vec![0u8; 32],
-            key_share_json: vec![0u8; 256], // Dummy size
-            base_id: openhttpa_proto::AtbId::new(),
-            version: ProtocolVersion::V2,
-            expires_secs: 0,
-            quotes: vec![],
-            secrets: vec![],
-            cargo: None,
-            ticket_resumption: None,
-            server_signatures: vec![],
-            #[cfg(feature = "zk")]
-            zk_proof: None,
-            #[cfg(not(feature = "zk"))]
-            zk_proof: None,
-        };
-        let header_map = dummy_resp.encode();
-        let mut response = (StatusCode::OK, Body::empty()).into_response();
-        response.headers_mut().extend(header_map);
-        return response;
-    }
 
     // 2. Deserialise the client key share from JSON.
     let client_share: ClientKeyShare = match serde_json::from_slice(&req_headers.key_shares_json) {
@@ -673,93 +597,6 @@ mod tests {
         );
     }
 
-    // ── Encrypted Hello handling ─────────────────────────────────────────
-
-    /// Send one Encrypted Hello whose decrypted plaintext is `plaintext`.
-    async fn send_encrypted_hello(plaintext: &[u8]) -> (axum::http::StatusCode, String) {
-        use openhttpa_crypto::pqc::MlKemPair;
-
-        let hpke_key = Arc::new(MlKemPair::generate().unwrap());
-        let state = Arc::new(AtHsHandlerState {
-            executor: Arc::new(openhttpa_core::handshake::AtHsExecutor::new(vec![], vec![])),
-            registry: crate::atb_registry::AtbRegistry::new(),
-            tee_provider: Arc::new(openhttpa_tee::mock::MockTeeProvider::default()),
-            verifier: None,
-            #[cfg(feature = "mesh")]
-            policy_engine: None,
-            atb_ttl: std::time::Duration::from_secs(3600),
-            challenge_key: [0u8; 32].into(),
-            identity_key: None,
-            hpke_key: Some(hpke_key.clone()),
-        });
-
-        let hpke_ct =
-            openhttpa_crypto::hpke::HpkeClient::seal(hpke_key.public_encap_key(), plaintext)
-                .unwrap();
-        let mut eh = hpke_ct.mlkem_ct;
-        eh.extend_from_slice(&hpke_ct.payload_ct);
-        eh.extend_from_slice(&hpke_ct.tag);
-
-        let req_hdrs = openhttpa_headers::attest_headers::AtHsRequestHeaders {
-            cipher_suites: vec![openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384],
-            random: vec![0u8; 32],
-            versions: vec![openhttpa_proto::ProtocolVersion::V2],
-            key_shares_json: b"{}".to_vec(),
-            date: "2026-04-27T00:00:00Z".to_owned(),
-            base_creation: openhttpa_proto::AtbCreation::New,
-            direct_attestation: true,
-            allow_untrusted_requests: true,
-            client_quotes: vec![],
-            challenge: None,
-            signatures: vec![],
-            ticket: None,
-            provenance: None,
-            encrypted_hello: Some(eh),
-        };
-
-        let mut req = axum::extract::Request::builder()
-            .uri("/attest")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        *req.headers_mut() = req_hdrs.encode();
-
-        let response = aths_handler(axum::extract::State(state), req).await;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        (status, String::from_utf8_lossy(&body).into_owned())
-    }
-
-    fn hello_payload(inner_headers: Vec<u8>, is_cover_traffic: bool) -> Vec<u8> {
-        serde_json::to_vec(&openhttpa_proto::EncryptedHelloPayload {
-            inner_headers,
-            is_cover_traffic,
-        })
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_encrypted_hello_cover_traffic() {
-        let (status, _) = send_encrypted_hello(&hello_payload(vec![], true)).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-    }
-
-    /// The server must refuse what it cannot honour rather than fall back to
-    /// the plaintext outer headers. The bodies differ from the later
-    /// "bad key-share JSON" rejection, so check them, not only the status.
-    #[tokio::test]
-    async fn test_encrypted_hello_fails_closed() {
-        for plaintext in [
-            hello_payload(b"inner".to_vec(), false),
-            b"not json".to_vec(),
-        ] {
-            let (status, body) = send_encrypted_hello(&plaintext).await;
-            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-            assert!(body.contains("Encrypted Hello"), "{body}");
-        }
-    }
-
     /// Run a complete, valid `AtHS` request from a client that sends no quotes
     /// against a server gated by `engine`.
     #[cfg(feature = "mesh")]
@@ -776,7 +613,6 @@ mod tests {
             atb_ttl: Duration::from_secs(3600),
             challenge_key: key.into(),
             identity_key: None,
-            hpke_key: None,
         });
 
         let now = std::time::SystemTime::now()
@@ -811,7 +647,6 @@ mod tests {
             signatures: vec![],
             ticket: None,
             provenance: None,
-            encrypted_hello: None,
         };
 
         let mut req = axum::extract::Request::builder()

@@ -47,7 +47,6 @@
 //!     signatures: vec![],
 //!     ticket: None,
 //!     provenance: None,
-//!     encrypted_hello: None,
 //! };
 //! let header_map: HeaderMap = req.encode();
 //!
@@ -115,7 +114,6 @@ header_name!(HDR_ATTEST_PROVENANCE, "attest-provenance");
 header_name!(HDR_ATTEST_TICKET_RESUMPTION, "attest-ticket-resumption");
 header_name!(HDR_ATTEST_ZK_PROOF, "attest-zk-proof");
 header_name!(HDR_ATTEST_AI_PROVENANCE_PROOF, "attest-ai-provenance-proof");
-header_name!(HDR_ATTEST_ENCRYPTED_HELLO, "attest-encrypted-hello");
 
 // ─── AHL canonicalization ────────────────────────────────────────────────────
 
@@ -606,8 +604,6 @@ pub struct AtHsRequestHeaders {
     pub ticket: Option<SessionTicket>,
     /// Optional provenance chain for multi-hop tracking (Phase 4).
     pub provenance: Option<ProvenanceChain>,
-    /// Optional Encrypted Client Hello payload (HPKE encapsulated).
-    pub encrypted_hello: Option<Vec<u8>>,
 }
 
 impl AtHsRequestHeaders {
@@ -727,10 +723,6 @@ impl AtHsRequestHeaders {
             );
         }
 
-        if let Some(ref eh) = self.encrypted_hello {
-            map.insert(HDR_ATTEST_ENCRYPTED_HELLO.clone(), encode_bytes_sfv(eh));
-        }
-
         map
     }
 
@@ -797,13 +789,6 @@ impl AtHsRequestHeaders {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
 
-        // Present but malformed is an error, never "absent": the client asked
-        // for protection it would not get.
-        let encrypted_hello = map
-            .contains_key(&*HDR_ATTEST_ENCRYPTED_HELLO)
-            .then(|| decode_bytes_sfv(map, &HDR_ATTEST_ENCRYPTED_HELLO))
-            .transpose()?;
-
         Ok(Self {
             cipher_suites,
             random,
@@ -818,7 +803,6 @@ impl AtHsRequestHeaders {
             signatures: vec![],
             ticket,
             provenance,
-            encrypted_hello,
         })
     }
 }
@@ -1254,7 +1238,6 @@ mod tests {
             signatures: vec![],
             ticket: None,
             provenance: None,
-            encrypted_hello: None,
         }
     }
 
@@ -1669,7 +1652,6 @@ mod proptest_headers {
                 signatures: vec![],
                 ticket: None,
                 provenance: None,
-                encrypted_hello: None,
             };
             let map = req.encode();
             let decoded = AtHsRequestHeaders::decode(&map).expect("statically known to be valid");
@@ -1727,7 +1709,6 @@ mod proptest_headers {
                 signatures: vec![],
                 ticket: None,
                 provenance: None,
-                encrypted_hello: None,
             };
             let map = req.encode();
             let decoded = AtHsRequestHeaders::decode(&map).expect("statically known to be valid");

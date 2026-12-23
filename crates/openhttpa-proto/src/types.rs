@@ -640,16 +640,6 @@ impl Default for PaddingConfig {
     }
 }
 
-/// Encapsulated metadata payload for the initial `AtHS` handshake (Encrypted Client Hello).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EncryptedHelloPayload {
-    /// The actual inner headers (JSON or SFV serialized).
-    pub inner_headers: Vec<u8>,
-    /// Flag indicating whether this is a dummy cover traffic request.
-    pub is_cover_traffic: bool,
-}
-
-/// Configuration for Oblivious HTTPA (OHTTPA) relays.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OhttpRelayConfig {
     /// The relay endpoint URI.

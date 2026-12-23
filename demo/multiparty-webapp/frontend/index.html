@@ -1660,9 +1660,6 @@
               <span class="sp-k">Bridge Ready</span>
               <span id="oracle-bridge-status" class="sp-v">Pending</span>
             </div>
-            <div style="margin-top: 1.2rem">
-              <button class="btn-s" onclick="showBridgeContract()">View Verifier Contract</button>
-            </div>
           </div>
         </div>
       </div>
@@ -3439,14 +3436,7 @@
         }
       }
 
-      function showBridgeContract() {
-        alert(
-          'EVM interface: OpenHttpaVerifier.sol (rejects every payload; on-chain verification is not implemented)\nBitcoin Script: Taproot Commitment (BitVM compatible)\n\nBoth available in the repository at /crates/openhttpa-contract/',
-        );
-      }
-
       window.runOracleFetch = runOracleFetch;
-      window.showBridgeContract = showBridgeContract;
       window.runStreamChat = runStreamChat;
       window.connectWs = connectWs;
       window.sendWsMessage = sendWsMessage;

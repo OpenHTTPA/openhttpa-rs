@@ -60,7 +60,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         atb_ttl: Duration::from_secs(3600),
         challenge_key: openhttpa_server::handlers::ChallengeKey::new([0u8; 32]),
         identity_key: None,
-        hpke_key: None,
         #[cfg(feature = "mesh")]
         policy_engine: None,
     });

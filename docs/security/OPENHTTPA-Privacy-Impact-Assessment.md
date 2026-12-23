@@ -50,9 +50,9 @@ The `Attest-Provenance` header MUST only contain the minimal information require
 
 `OpenHTTPA` ensures that all sensitive headers, including `Attest-Provenance`, are encrypted within the established AtHS session, protecting them from passive network observers.
 
-### 4.4 Encrypted Client Hello (Metadata Protection)
+### 4.4 Handshake Metadata
 
-Handshake parameters such as the requested protocol versions, cipher suites, and specific routing identifiers can uniquely fingerprint a client or agent prior to session establishment. The `Attest-Encrypted-Hello` extension is specified to address this, but this implementation does not yet conceal these fields: the client never sends the extension, and the server rejects any that carries inner headers. Treat handshake parameters as observable unless an outer TLS layer protects them.
+Handshake parameters (protocol versions, cipher suites, public key shares, attestation evidence) can help to fingerprint a client or agent. An outer TLS connection hides them from the network path, but not from whoever terminates that TLS. They contain no application data. `OpenHTTPA` does not try to hide them from the TLS edge ([ADR-007](../adr/ADR-007-encrypted-hello.md)).
 
 ## 5. User Agency and Transparency
 
