@@ -174,7 +174,7 @@ The extension enforces strict transcript binding by injecting a mathematically s
 
 ### 10.2 ZK-Integrated Data Verification
 
-For maximum assurance on-chain, the extension supports the generation of RISC Zero ZK-STARK proofs. These proofs allow a public blockchain verifier (e.g., an EVM contract) to confirm that:
+The design calls for RISC Zero ZK-STARK proofs that let a public blockchain verifier (e.g., an EVM contract) confirm the following. This is not implemented: the current guest does not verify the TEE quote, so its proofs are rejected, and the EVM contract rejects every payload.
 
 1.  The data was fetched via a valid `OpenHTTPA` session.
 2.  The data transformation (e.g., price aggregation) was performed correctly inside the TEE.

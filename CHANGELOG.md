@@ -11,6 +11,32 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+- **⚠️ BREAKING: `OpenHttpaOracleVerifier.sol` no longer approves payloads.** It checked only field
+  lengths and a prefix, never the quote or the ZK receipt, then emitted `PayloadVerified` and
+  returned `true`, so anyone could forge a verified payload. It now always reverts with
+  `VerificationUnavailable()`, and the event is removed. **Stop relying on any deployed copy.**
+- **⚠️ BREAKING: ZK proofs are not accepted as TEE evidence.** The guest committed
+  `is_valid = true` without verifying the quote, discarded its one signature check, and took the
+  DCAP root certificate and TCB data from the prover. A journal layout mismatch happened to stop
+  such proofs from decoding. The guest now commits `is_valid = false`, the layouts match, the
+  unsound verifier code is gone, and `ZkVerifier` reports why it rejects. The guest image ID changes.
+- `ZkVerifier` ignores `RISC0_DEV_MODE`, which makes fake receipts verify, in release builds.
+- **⚠️ BREAKING: only implemented cipher suites are negotiated.** The handshake always ran
+  X25519 + ML-KEM-768, but the server also negotiated `P384_ML_KEM1024_AES256GCM_SHA384` by
+  default, and any suite it was configured with, recording a suite the session did not use.
+  `P384_ML_KEM1024_AES256GCM_SHA384` now runs P-384 + ML-KEM-1024 (see Added). Classical suites
+  have no key exchange here: `CipherSuite::preferred_list` omits them, `AtHsExecutor` drops them
+  with an error log, and preflight advertises exactly what the executor accepts (it used to
+  advertise the classical `X25519_AES256GCM_SHA384`). Clients that offer only classical suites, or
+  that offer the P-384 suite with an X25519 key share, are refused. Transcript layout, combiner
+  and key schedule are unchanged, and so is the default suite.
+- **Encrypted Hello fails closed.** The server decrypted `Attest-Encrypted-Hello`, discarded its
+  inner headers and continued on the plaintext outer ones; malformed values were treated as absent.
+  Both are now rejected with `400`. Cover-traffic probes still work. README, SECURITY.md, the
+  privacy assessment and the roadmap no longer claim that handshake metadata is concealed.
+- Updated Next.js to 16.5.3 in the agent demo; 16.4.0 had critical remote code execution
+  advisories (GHSA-2464-fhr4-w9xw, GHSA-673q-mjm6-r5xr).
+- Updated `ark-crypto-primitives` to 0.5.1 (RUSTSEC-2026-0664, reached through `risc0-groth16`).
 - **Formal V&V audit 2026-12-09 (VV-01 … VV-08):**
   - **⚠️ BREAKING (ADR-006, VV-08): 0-RTT flights use salted fresh keys, fresh counters and their
     own `AtbId`.** `Rtt0ResumptionMiddleware` restored a ticket's original keys and counters when no
@@ -238,6 +264,9 @@ is still allowed (for unauthenticated modes).
 
 ### Added
 
+- **P-384 + ML-KEM-1024 key exchange** for `P384_ML_KEM1024_AES256GCM_SHA384` (`0x0002`):
+  `HybridKemPair::generate_for(suite)`, `MlKemPair::generate_1024()` and
+  `OpenHttpaClientBuilder::cipher_suite(suite)`. Servers accept it by default; clients opt in.
 - `openhttpa-fabric` crate for distributed memory synchronization and integration with mesh node via MCP tools.
 - Auto-attestation with hardware TEE federation and optional ZAA compression support.
 - Configurable policy engine with namespace, debug, and keyword intent enforcement.
@@ -269,6 +298,23 @@ is still allowed (for unauthenticated modes).
 - `CONTRIBUTING.md` — Added Wire-Format Versioning policy.
 
 ---
+
+### Fixed
+
+- Docker images build again. Their Rust base images (1.88 and 1.91) were older than the workspace
+  MSRV and than `cargo-chef` needs. `deploy/tee-ingress` moves from Debian bullseye to bookworm.
+- The agent demo no longer claims that it verified the server's TEE. It waited one second and logged
+  "verified against Intel PCK" for a mock quote; it now says that the quote is simulated and unchecked.
+- Browser tests: the 0-RTT test sends the salt that ADR-006 requires, and also checks that a missing
+  salt and a reused ticket are refused.
+- The demo no longer shows "Hardware Verified" when it runs on mock attestation: `/api/status` and
+  `/health` reported `is_mock: false` because the mock is relabelled as TDX for the composite view.
+- The demo backend image starts again. It was a release build, and release builds refuse mock
+  attestation; it now uses the optimized dev profile.
+- `Dockerfile.prod` now starts: it ran a glibc backend on Alpine, nginx could not write its PID file
+  as a non-root user, and nginx and the backend were configured for the same port.
+- `openhttpa-server` compiles again with the `mesh` feature, so the `AtHS` policy-engine gate is
+  usable. `make clippy` and `make test` now cover the `fabric`, `mesh` and `a2a` server features.
 
 ## [0.1.0] — 2026-05-05 (Pre-release baseline)
 

@@ -49,7 +49,7 @@ The AtHS establishes a session between a client and a TEE-based server.
 - `Attest-Base-ID`: 16-byte session identifier (UUID).
 - `Attest-Quotes`: One or more TEE attestation quotes.
 - `Attest-Server-Signatures`: Post-quantum and hardware-backed digital signatures (ML-DSA, TEE-ECDSA).
-- `Attest-ZK-Proof`: (Optional) Succinct Zero-Knowledge proof (RISC Zero Receipt) verifying the hardware attestation and transcript binding.
+- `Attest-ZK-Proof`: (Optional, experimental) RISC Zero receipt for the transcript binding. It does not verify the hardware attestation yet; verifiers MUST NOT accept it as attestation evidence.
 - `Attest-Expires`: Session TTL in seconds.
 - `Attest-Ticket-Resumption`: Opaque encrypted ticket for session resumption (Phase 5).
 
@@ -91,13 +91,14 @@ session ([ADR-006](docs/adr/ADR-006-rtt0-fresh-keys-and-flight-id.md)).
 Privacy-preserving transport using HPKE encapsulation.
 
 - **Transports**: `message/oblivious-http`
-- **Encapsulation**: HPKE(X25519, HKDF-SHA256, AES-GCM-256)
+- **Encapsulation**: ML-KEM-768 (FIPS 203), HKDF-SHA256, AES-256-GCM
 
 ### Phase 7: ZK-HTTPA (Succinct Proofs)
 
 Optional, high-privacy extension using Zero-Knowledge proofs to wrap TEE attestation.
 
-- **Mechanism**: The server generates a ZK-SNARK (using RISC Zero) that proves the validity of the TEE quote and its binding to the handshake transcript.
+- **Mechanism**: The server generates a RISC Zero proof of the binding between `report_data` and the handshake transcript.
+- **Status**: Experimental. The guest does not verify the TEE quote yet, so a proof is not evidence of a TEE and `ZkVerifier` rejects it.
 - **Benefit**: Eliminates the need to share raw hardware metadata with the client.
 - **Header**: `Attest-ZK-Proof` (Receipt bytes).
 - **Status**: Disabled by default. Requires explicit opt-in.
@@ -108,8 +109,12 @@ Optional, high-privacy extension using Zero-Knowledge proofs to wrap TEE attesta
 
 `OpenHTTPA` mandates hybrid post-quantum resilience:
 
-- **Classical**: X25519 or P-384
-- **Post-Quantum**: ML-KEM-768 or ML-KEM-1024 (FIPS 203)
+- **Classical**: X25519 (default) or P-384
+- **Post-Quantum**: ML-KEM-768 (default) or ML-KEM-1024 (FIPS 203)
+  The two suites are `X25519_ML_KEM768_AES256GCM_SHA384` and `P384_ML_KEM1024_AES256GCM_SHA384`.
+  A client sends one key share, so it offers only the suite that share belongs to
+  (`OpenHttpaClientBuilder::cipher_suite`); servers accept both by default. Server identity
+  signatures are ML-DSA-65 under either suite.
 - **Signatures**: ML-DSA-65 or higher (FIPS 204) for post-quantum identity. (See [ADR-002](docs/adr/ADR-002-mldsa-fips-conflict.md) regarding FIPS migration status).
   Identity signatures are pure ML-DSA with a role-specific FIPS 204 context ([ADR-005](docs/adr/ADR-005-mldsa-context-strings.md)):
   the server's transcript signature in `Attest-Server-Signatures` is

@@ -52,7 +52,7 @@ The `Attest-Provenance` header MUST only contain the minimal information require
 
 ### 4.4 Encrypted Client Hello (Metadata Protection)
 
-Handshake parameters such as the requested protocol versions, cipher suites, and specific routing identifiers can uniquely fingerprint a client or agent prior to session establishment. `OpenHTTPA` mitigates this via the `Attest-Encrypted-Hello` extension, allowing the client to encapsulate these fields using ML-KEM HPKE. This reduces the observable metadata to cover traffic, hindering traffic analysis and censorship attempts.
+Handshake parameters such as the requested protocol versions, cipher suites, and specific routing identifiers can uniquely fingerprint a client or agent prior to session establishment. The `Attest-Encrypted-Hello` extension is specified to address this, but this implementation does not yet conceal these fields: the client never sends the extension, and the server rejects any that carries inner headers. Treat handshake parameters as observable unless an outer TLS layer protects them.
 
 ## 5. User Agency and Transparency
 

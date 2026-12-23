@@ -56,9 +56,11 @@ checks.
 
 **Not claimed.** At-most-once acceptance of a 0-RTT ticket (0-RTT data is
 replayable at the protocol level; single-use is enforced by the replay guard).
-Cipher-suite downgrade (former FV-01) has no cryptographic effect: every suite
-runs the same hybrid KEM and AES-256-GCM, the selected suite is in `T`, and the
-client rejects a suite it did not offer (VV-06).
+Cipher-suite downgrade (former FV-01) is not modelled as a query. The server
+negotiates two hybrid suites (X25519 + ML-KEM-768 and P-384 + ML-KEM-1024, both
+with AES-256-GCM); the model abstracts either as one ideal hybrid KEM. The
+selected suite is in `T`, and a client offers exactly one suite and rejects any
+other answer (VV-06).
 
 ## `replay_guard.pv`
 

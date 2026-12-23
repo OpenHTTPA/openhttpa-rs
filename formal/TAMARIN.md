@@ -4,7 +4,12 @@ Run with `make formal-tamarin` (`tamarin-prover --prove formal/handshake.spthy`)
 
 ## Status (VV-07 — 2026-12-09)
 
-**Results pending re-run.** The previous version of this report listed lemma
+**Re-run on 2026-12-22: inconclusive.** Each of the six lemmas was run alone
+with Tamarin 1.12.0 and Maude 3.5.1 (`--prove=<lemma> --heuristic=s`, 4 cores,
+14 GB). All six reached the 25-minute limit without a result: none was verified
+and none was falsified. A longer run, or helper lemmas, is still needed.
+
+**Results remain pending.** The previous version of this report listed lemma
 names that do not exist in `handshake.spthy` and its step counts could not be
 reproduced. The 2026-12-09 audit also found two lemma statements that did not
 mean what their names claim (see the header of the lemma block in the model):

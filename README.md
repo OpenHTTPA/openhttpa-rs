@@ -38,7 +38,7 @@ Traditional Transport Layer Security (TLS) terminates at the network edge (e.g.,
 - **Hardware-Rooted Trust (SIGMA-I)**: Integrates hardware attestation quotes (Entity Attestation Tokens) directly into the key exchange, enabling mutual, hardware-verified authentication.
 - **Semantic Context Binding**: Introduces the Attested Header List (AHL) to cryptographically bind Application Layer (L7) semantics (HTTP Method, Request-URI) to the session MAC, mitigating Confused Deputy and semantic re-routing vectors.
 - **Post-Quantum Cryptographic Agility**: Implements a hybrid key exchange and signature scheme utilizing NIST-standardized ML-KEM-768 and ML-DSA-65 to ensure resilience against "Harvest Now, Decrypt Later" (HNDL) quantum threats.
-- **Encrypted Client Hello (Metadata Protection)**: Employs ML-KEM HPKE encapsulation during the initial handshake to conceal requested protocol versions and cipher suites, making the setup sequence highly resistant to observer fingerprinting.
+- **Encrypted Client Hello (experimental, incomplete)**: The server can open ML-KEM-sealed cover-traffic probes. Concealing real handshake parameters is not implemented; such requests are rejected.
 - **Strict Post-Quantum Memory Safety**: Leverages `zeroize` across all cryptographic buffers to guarantee deterministic key destruction upon variable drop, effectively neutralizing use-after-free and cross-request data leaks.
 
 ## Use Cases
@@ -63,7 +63,7 @@ Traditional Transport Layer Security (TLS) terminates at the network edge (e.g.,
 - **TEE-Native Orchestration Layer**: Dual-component ingress controller (`openhttpa-ingress`) and event broker (`openhttpa-broker`) executing entirely within the TEE boundary to terminate sessions natively and eliminate host OS exposure.
 - **Production-Grade Resilience**: Implements durable cryptographic nonce persistence, real-time Attestation Revocation List (ARL) evaluations, and strict monotonic counter synchronization to preclude replay vectors.
 - **Cryptographic Semantic Context**: Integrates the Attest Header List (AHL) to mathematically bind Application Layer (L7) semantics (HTTP Method, Request-URI) to the session MAC, definitively neutralizing semantic re-routing and confused deputy attacks.
-- **Trustless Blockchain Oracles**: Bridges deterministic Web2 API responses to EVM/Bitcoin networks utilizing TEE-attested provenance derivations coupled with Zero-Knowledge (ZK-STARK) succinct execution proofs.
+- **Blockchain Oracles (experimental)**: Fetches Web2 API responses inside a TEE and binds them to a quote that off-chain verifiers can check. On-chain verification is not implemented: the EVM contract rejects every payload, and ZK proofs do not yet cover the TEE quote.
 - **Canonical Handshake Transcripts**: Enforces length-prefixed, deterministically serialized binary fields for all handshake transcripts, guaranteeing exact cross-platform cryptographic hash derivation.
 - **Rigorous Software Quality Assurance**: Enforces strict `#![deny(warnings)]` workspace compiler configurations and employs continuous static analysis to guarantee memory safety and deterministic operational behavior.
 
@@ -100,10 +100,10 @@ crates/
   openhttpa-mcp/                     Model Context Protocol (MCP) over `OpenHTTPA`
   openhttpa-mesh/                    Attested Agent Mesh (AAM) & Swarm orchestration
   openhttpa-oracle/                  Confidential Web2-to-Web3 Oracle Bridge
-  openhttpa-contract/                On-chain verifiers (Solidity, Bitcoin Taproot)
+  openhttpa-contract/                Oracle contract interface (rejects all payloads), Bitcoin Taproot templates
   openhttpa-a2a/                     High-level Agent-to-Agent secure messaging
   openhttpa-fabric/                  Distributed memory synchronization for AI agents
-  openhttpa-zk/                      Zero-Knowledge succinct proof generation and verification
+  openhttpa-zk/                      ZK proofs (experimental; TEE quotes not yet verified in the guest)
   openhttpa-ingress/                 TEE-native HTTP Reverse Proxy for orchestration
   openhttpa-broker/                  TEE-native Event Bus for secure session termination
 bindings/
@@ -215,7 +215,7 @@ Detailed reports and proofs are available in the [Formal Security Suite](#formal
 - **FIPS 140-3 Certification Validation**: Completing formal NIST CMVP validation for the underlying `aws-lc-rs` cryptographic boundary.
 - **IETF RFC Publication**: Advancing `draft-openhttpa-protocol-02` through the Independent Submission stream toward an official Request for Comments (RFC).
 - **Expanded Hardware Support**: Extending native attestation providers to include upcoming confidential compute architectures (e.g., RISC-V Keystone).
-- **ZK-Oracle Mainnet Deployment**: Transitioning the Confidential Oracle Bridge from evaluation to full production deployment on EVM/Bitcoin mainnets.
+- **On-chain oracle verification**: Verify TEE quotes inside the ZK guest, then have the EVM contract verify that proof. Until then the contract rejects every payload.
 
 ## Build
 
