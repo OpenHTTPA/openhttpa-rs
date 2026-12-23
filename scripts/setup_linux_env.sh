@@ -212,18 +212,7 @@ else
     echo "✓ trivy is already installed."
 fi
 
-# 9. Install Foundry (for Solidity verification)
-if ! has_cmd forge; then
-    echo "⛓️ Installing Foundry..."
-    curl -L https://foundry.paradigm.xyz -o "$SETUP_TMP_DIR/foundry-init.sh"
-    bash "$SETUP_TMP_DIR/foundry-init.sh"
-    export PATH="$HOME/.foundry/bin:$PATH"
-    foundryup
-else
-    echo "✓ Foundry (forge) is already installed."
-fi
-
-# 10. Install project package dependencies (if run in repo root)
+# 9. Install project package dependencies (if run in repo root)
 if [ -f "package.json" ]; then
     echo "📦 Installing project npm packages..."
     pnpm install

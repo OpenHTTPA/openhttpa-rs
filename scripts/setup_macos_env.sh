@@ -114,15 +114,7 @@ if ! command -v trivy &> /dev/null; then
     brew install trivy
 fi
 
-# 9. Install Foundry (for Solidity verification)
-echo "⛓️ Installing Foundry..."
-if ! command -v forge &> /dev/null; then
-    curl -L https://foundry.paradigm.xyz -o "$SETUP_TMP_DIR/foundry-init.sh"
-    bash "$SETUP_TMP_DIR/foundry-init.sh"
-    export PATH="$HOME/.foundry/bin:$PATH"
-    foundryup
-fi
-# 10. Install project package dependencies (if run in repo root)
+# 9. Install project package dependencies (if run in repo root)
 if [ -f "package.json" ]; then
     echo "📦 Installing project npm packages..."
     pnpm install

@@ -19,10 +19,6 @@
 //!   Intel PCS collateral with a pinned Intel SGX Root CA, enforced PCK/Root
 //!   CA CRLs, strict TCB status, debug, report-data (incl. Azure paravisor)
 //!   and MRTD/RTMR policy (feature `tdx_dcap`).
-//! * **TPM 2.0** — [`TpmVerifier`] compiles and runs but the AIK signature
-//!   verification step (step 2) is **not yet implemented**. Only QUDD nonce
-//!   comparison is performed. **Do not use in production without completing the
-//!   implementation.** Track in issue #TBD.
 //! * **Pluggable** — implement [`QuoteVerifier`] for any other backend.
 //!
 //! The verifier must be hardened against SSRF, `DoS`, and slow-loris attacks.
@@ -59,7 +55,6 @@ pub mod snp_verifier;
 pub mod tdx_dcap_verifier;
 #[cfg(test)]
 mod tests;
-pub mod tpm_verifier;
 pub mod verifier;
 
 pub use eat::{EatSignAlgorithm, create_signed_eat, verify_signed_eat};
@@ -85,7 +80,6 @@ pub use tdx_dcap_verifier::{
 ///
 /// Only QUDD nonce comparison is implemented.  The AIK signature
 /// verification step is pending.  **Do not use in production.**
-pub use tpm_verifier::TpmVerifier;
 pub use verifier::{
     EatClaims, PolicyEngine, QuoteVerifier, RevocationProvider, VerificationError,
     VerificationResult,

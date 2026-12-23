@@ -60,10 +60,10 @@ Traditional Transport Layer Security (TLS) terminates at the network edge (e.g.,
 - **Transport Layer Independence**: Designed for agnostic multiplexing over HTTP/2 (`hyper`/`h2`), HTTP/3 (`quinn`/`h3`), and Remote Procedure Calls via gRPC (`tonic`).
 - **Comprehensive FFI Binding Surface**: Exposes memory-safe Foreign Function Interfaces for Python (`PyO3`/`maturin`), Node.js (`napi-rs`), ANSI C (`cbindgen`), and Go (`cgo`).
 - **Autonomous Agentic Architectures**: Natively provisions the Attested Agent Mesh (AAM) and Model Context Protocol (MCP) enabling secure, confidential multi-hop tool delegation among decentralized AI agents.
-- **TEE-Native Orchestration Layer**: Dual-component ingress controller (`openhttpa-ingress`) and event broker (`openhttpa-broker`) executing entirely within the TEE boundary to terminate sessions natively and eliminate host OS exposure.
+- **TEE-Native Ingress (experimental)**: `openhttpa-ingress` is a skeleton and not usable yet. For an attested reverse proxy use `openhttpa-proxy`.
 - **Production-Grade Resilience**: Implements durable cryptographic nonce persistence, real-time Attestation Revocation List (ARL) evaluations, and strict monotonic counter synchronization to preclude replay vectors.
 - **Cryptographic Semantic Context**: Integrates the Attest Header List (AHL) to mathematically bind Application Layer (L7) semantics (HTTP Method, Request-URI) to the session MAC, definitively neutralizing semantic re-routing and confused deputy attacks.
-- **Blockchain Oracles (experimental)**: Fetches Web2 API responses inside a TEE and binds them to a quote that off-chain verifiers can check. On-chain verification is not implemented: the EVM contract rejects every payload, and ZK proofs do not yet cover the TEE quote.
+- **Blockchain Oracles (experimental)**: Fetches Web2 API responses inside a TEE and binds them to a quote that off-chain verifiers can check. There is no on-chain verification, and ZK proofs do not yet cover the TEE quote.
 - **Canonical Handshake Transcripts**: Enforces length-prefixed, deterministically serialized binary fields for all handshake transcripts, guaranteeing exact cross-platform cryptographic hash derivation.
 - **Rigorous Software Quality Assurance**: Enforces strict `#![deny(warnings)]` workspace compiler configurations and employs continuous static analysis to guarantee memory safety and deterministic operational behavior.
 
@@ -100,12 +100,10 @@ crates/
   openhttpa-mcp/                     Model Context Protocol (MCP) over `OpenHTTPA`
   openhttpa-mesh/                    Attested Agent Mesh (AAM) & Swarm orchestration
   openhttpa-oracle/                  Confidential Web2-to-Web3 Oracle Bridge
-  openhttpa-contract/                Oracle contract interface (rejects all payloads), Bitcoin Taproot templates
   openhttpa-a2a/                     High-level Agent-to-Agent secure messaging
   openhttpa-fabric/                  Distributed memory synchronization for AI agents
   openhttpa-zk/                      ZK proofs (experimental; TEE quotes not yet verified in the guest)
-  openhttpa-ingress/                 TEE-native HTTP Reverse Proxy for orchestration
-  openhttpa-broker/                  TEE-native Event Bus for secure session termination
+  openhttpa-ingress/                 TEE-native ingress (experimental skeleton)
 bindings/
   ...
 modules/
@@ -215,7 +213,7 @@ Detailed reports and proofs are available in the [Formal Security Suite](#formal
 - **FIPS 140-3 Certification Validation**: Completing formal NIST CMVP validation for the underlying `aws-lc-rs` cryptographic boundary.
 - **IETF RFC Publication**: Advancing `draft-openhttpa-protocol-02` through the Independent Submission stream toward an official Request for Comments (RFC).
 - **Expanded Hardware Support**: Extending native attestation providers to include upcoming confidential compute architectures (e.g., RISC-V Keystone).
-- **On-chain oracle verification**: Verify TEE quotes inside the ZK guest, then have the EVM contract verify that proof. Until then the contract rejects every payload.
+- **ZK proofs of TEE quotes**: Verify TEE quotes inside the ZK guest, so that a proof covers the hardware evidence.
 
 ## Build
 

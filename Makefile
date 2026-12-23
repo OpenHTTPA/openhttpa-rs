@@ -80,7 +80,7 @@ ci: ## Run all standard CI checks
 ci-tools: fmt audit check-bindings
 
 .PHONY: ci-rust
-ci-rust: clippy test test-rust-examples test-contracts
+ci-rust: clippy test test-rust-examples
 
 .PHONY: verify-core
 verify-core: format clippy build build-release test test-release ## Verify core Rust crates
@@ -128,7 +128,7 @@ verify-all: verify-core check-bindings verify-examples ci verify-pgp ## Exhausti
 	@echo "The OpenHTTPA project stack is verified for production readiness."
 
 .PHONY: ci-parallel
-ci-parallel: fmt audit clippy test test-rust-examples check-bindings test-contracts verify-pgp
+ci-parallel: fmt audit clippy test test-rust-examples check-bindings verify-pgp
 
 ## -- Development --
 
@@ -287,17 +287,11 @@ node_modules: package.json pnpm-lock.yaml ## Ensure Node.js dependencies are ins
 .PHONY: fmt
 fmt: node_modules ## Check code formatting
 	+rustup run stable cargo fmt --all -- --check
-	@if command -v forge >/dev/null 2>&1; then \
-		cd crates/openhttpa-contract && forge fmt --check; \
-	fi
 	pnpm run fmt:check
 
 .PHONY: format
 format: node_modules ## Apply code formatting
 	+rustup run stable cargo fmt --all
-	@if command -v forge >/dev/null 2>&1; then \
-		cd crates/openhttpa-contract && forge fmt; \
-	fi
 	pnpm run fmt
 
 # Audit dependencies for vulnerabilities and licenses
@@ -594,18 +588,6 @@ example-llm: ## Run verified AI chat example
 .PHONY: example-crypto
 example-crypto: ## Run crypto test vector generation example
 	+cargo run --example gen_vectors -p openhttpa-crypto
-
-.PHONY: build-contracts
-build-contracts: ## Build Solidity contracts
-	@if command -v forge >/dev/null 2>&1; then \
-		cd crates/openhttpa-contract && forge build; \
-	fi
-
-.PHONY: test-contracts
-test-contracts: ## Run Solidity contract tests
-	@if command -v forge >/dev/null 2>&1; then \
-		cd crates/openhttpa-contract && forge test; \
-	fi
 
 ## -- Bindings --
 
