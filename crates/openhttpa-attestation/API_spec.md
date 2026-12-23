@@ -15,14 +15,14 @@ The `QuoteVerifier` trait is the primary extension point. Implementors are respo
 
 **Supported backends** (feature-gated):
 
-| Feature Flag | Backend                               | Notes                                                |
-| ------------ | ------------------------------------- | ---------------------------------------------------- |
-| _(default)_  | Mock verifier (`MockVerifier`)        | SHA-384 pseudo-quote; test/CI use only               |
-| `mock`       | Mock provider (`MockVerifier`)        | Always validates mock quotes for test.               |
-| `maa`        | Azure MAA (`MaaVerifier`)             | Submits to Microsoft Azure Attestation REST endpoint |
-| `amd_snp`    | AMD SNP                               | Verifies VCEK-signed SEV-SNP attestation reports     |
-| `ita`        | Intel Trust Authority (`ItaVerifier`) | Cloud-agnostic verification as a service             |
-| `nvidia`     | NVIDIA GPU (`NvidiaGpuVerifier`)      | H100 Confidential Computing attestation              |
+| Feature Flag  | Backend                               | Notes                                                |
+| ------------- | ------------------------------------- | ---------------------------------------------------- |
+| _(default)_   | Mock verifier (`MockVerifier`)        | SHA-384 pseudo-quote; test/CI use only               |
+| `mock`        | Mock provider (`MockVerifier`)        | Always validates mock quotes for test.               |
+| `maa`         | Azure MAA (`MaaVerifier`)             | Submits to Microsoft Azure Attestation REST endpoint |
+| `amd_snp`     | AMD SNP                               | Verifies VCEK-signed SEV-SNP attestation reports     |
+| `ita`         | Intel Trust Authority (`ItaVerifier`) | Cloud-agnostic verification as a service             |
+| `nvidia_nras` | NVIDIA GPU (`NvidiaRemoteVerifier`)   | Asks NVIDIA's Remote Attestation Service             |
 
 ---
 
@@ -154,14 +154,6 @@ let verifier: Arc<dyn QuoteVerifier> = Arc::new(MockVerifier::default());
 
 **Security Warning**: `MockVerifier` accepts any quote that contains a valid SHA-384 hash of the `report_data`. It provides **no** hardware root of trust. Never use in production. The server logs a security-level `ERROR` when a mock verifier is active.
 
-### `NvidiaGpuVerifier`
-
-```rust
-pub use nvidia_verifier::NvidiaGpuVerifier;
-```
-
-Verifies NVIDIA Hopper GPU Confidential Computing attestation quotes. Validates the RIM certificate chain and the GPU measurement against NVIDIA's attestation service.
-
 ### `ItaVerifier` (feature: `ita`)
 
 ```rust
@@ -180,14 +172,14 @@ pub use maa_verifier::MaaVerifier;
 
 Submits quotes to the Microsoft Azure Attestation REST endpoint. The verifier must be hardened against SSRF, DoS, and slow-loris attacks.
 
-### `NvidiaRemoteVerifier` (feature: `ita`)
+### `NvidiaRemoteVerifier` (feature: `nvidia_nras`)
 
 ```rust
-#[cfg(feature = "ita")]
+#[cfg(feature = "nvidia_nras")]
 pub use nvidia_remote_verifier::NvidiaRemoteVerifier;
 ```
 
-Submits NVIDIA GPU quotes to a remote NVIDIA attestation service.
+Submits NVIDIA GPU quotes to NVIDIA's Remote Attestation Service, then checks the signature, nonce, time, GPU count and measurement result of its answer. Only use it next to a CPU TEE verifier.
 
 ---
 
@@ -263,7 +255,6 @@ pub use verifier::{EatClaims, PolicyEngine, QuoteVerifier, RevocationProvider, V
 // Concrete types
 
 pub use mock_verifier::MockVerifier;
-pub use nvidia_verifier::NvidiaGpuVerifier;
 pub use policy::SimplePolicy;
 
 // Feature-gated

@@ -306,6 +306,12 @@ Multiple quotes are encoded in the `Attest-Quotes` header as an RFC 8941 **List 
 1. A **Token** identifying the TEE type (e.g., `intel_tdx`, `nvidia_gpu`).
 2. A **Byte Sequence** containing the raw attestation report/quote.
 
+### GPU Quotes
+
+An `nvidia_gpu` quote is a JSON object with `arch` (`HOPPER` or `BLACKWELL`) and `evidence_list`, which holds one `{evidence, certificate}` pair per GPU, both Base64. Each GPU signs the nonce `SHA-256("openhttpa/nvidia-gpu/v1" || report_data)`.
+
+A peer MUST reject a quote set that contains only `nvidia_gpu` quotes, because a GPU does not attest the software that holds the session key. A peer that needs a GPU must require the `nvidia_gpu` type explicitly; otherwise its absence goes unnoticed.
+
 ### Transcript Binding
 
 To prevent "Hardware Splitting" and "Cross-Role Reuse" attacks (T-10), the protocol MUST bind the session transcript hash to the `ReportData` or `Nonce` field of every hardware provider's report using a domain-separated prefix.

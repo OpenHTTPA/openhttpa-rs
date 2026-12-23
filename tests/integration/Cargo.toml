@@ -6,12 +6,15 @@ publish = false
 license.workspace = true
 
 [features]
-# Tests that need a real TDX or SEV-SNP guest (tests/tee_hardware.rs).
+# Tests that need a real TDX or SEV-SNP guest (tests/tee_hardware.rs), some
+# also with an NVIDIA GPU (tests/gpu_hardware.rs).
 tee-hardware = [
     "openhttpa-tee/tdx",
     "openhttpa-tee/sev_snp",
+    "openhttpa-tee/nvidia_gpu",
     "openhttpa-attestation/tdx_dcap",
     "openhttpa-attestation/amd_snp",
+    "openhttpa-attestation/nvidia_nras",
 ]
 
 [dev-dependencies]
@@ -30,6 +33,7 @@ axum = { workspace = true }
 hyper = { workspace = true, features = ["full"] }
 http-body-util = "0.1"
 bytes = { workspace = true }
+base64ct = { workspace = true }
 openhttpa-headers = { path = "../../crates/openhttpa-headers" }
 serde_json = "1.0"
 hex = "0.4"

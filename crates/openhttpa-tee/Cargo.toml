@@ -24,7 +24,7 @@ tpm       = []
 azure_vtpm = ["sev_snp", "dep:az-cvm-vtpm", "dep:az-snp-vtpm"]
 # Intel TDX on Azure CVMs: vTPM HCL report + IMDS /acc/tdquote (no /dev/tdx_guest).
 azure_tdx_vtpm = ["dep:az-cvm-vtpm", "dep:az-tdx-vtpm"]
-nvidia_gpu = []
+nvidia_gpu = ["dep:base64ct", "dep:nvml-wrapper"]
 aws_nitro = ["aws-nitro-enclaves-nsm-api"]
 
 [dependencies]
@@ -55,6 +55,10 @@ sev = { version = "8.0.0", optional = true, default-features = false, features =
 az-cvm-vtpm = { version = "0.8", optional = true }
 az-snp-vtpm = { version = "0.8", optional = true }
 az-tdx-vtpm = { version = "0.8", optional = true, default-features = false, features = ["attester"] }
+
+# NVIDIA GPUs. Loads libnvidia-ml.so.1 at run time.
+base64ct     = { workspace = true, optional = true }
+nvml-wrapper = { version = "0.13", optional = true }
 
 # TrustZone (raw FFI via system libteec)
 optee-teec = { version = "0.9", optional = true }

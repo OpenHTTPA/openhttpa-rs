@@ -13,8 +13,8 @@
 //!   ARK, verifies the VCEK/VLEK chain and report signature, and enforces report
 //!   data, debug, SVN, and launch-measurement policy (feature `amd_snp`). AMD CRL
 //!   freshness remains the caller's responsibility.
-//! * **NVIDIA NRAS** — validates signed NVIDIA Remote Attestation Service results,
-//!   requiring the signed nonce and a positive RIM result (feature `nvidia_nras`).
+//! * **NVIDIA NRAS** — sends GPU evidence to NVIDIA's Remote Attestation Service
+//!   and checks its signed result against the session (feature `nvidia_nras`).
 //! * **Intel TDX (DCAP)** — first-party verification of TD quotes against
 //!   Intel PCS collateral with a pinned Intel SGX Root CA, enforced PCK/Root
 //!   CA CRLs, strict TCB status, debug, report-data (incl. Azure paravisor)
@@ -46,7 +46,6 @@ pub mod maa_verifier;
 pub mod mock_verifier;
 #[cfg(any(feature = "ita", feature = "nvidia_nras"))]
 pub mod nvidia_remote_verifier;
-pub mod nvidia_verifier;
 pub mod policy;
 /// AMD SEV-SNP quote verifier (M4 — `amd_snp` feature).
 pub mod snp_verifier;
@@ -65,7 +64,6 @@ pub use ita_verifier::ItaVerifier;
 pub use mock_verifier::MockVerifier;
 #[cfg(any(feature = "ita", feature = "nvidia_nras"))]
 pub use nvidia_remote_verifier::NvidiaRemoteVerifier;
-pub use nvidia_verifier::NvidiaGpuVerifier;
 pub use policy::{SimplePolicy, classify_silicon_root_bits};
 /// AMD SEV-SNP verifier (M4). Available on all feature configurations;
 /// full chain verification requires `--features amd_snp`.
@@ -74,12 +72,6 @@ pub use snp_verifier::SevSnpVerifier;
 pub use tdx_dcap_verifier::{
     IntelCollateral, TdxDcapVerifier, TdxPckFlags, TdxPolicy, TdxVerificationReport,
 };
-/// TPM 2.0 PCR quote verifier.
-///
-/// # ⚠️ Production stub
-///
-/// Only QUDD nonce comparison is implemented.  The AIK signature
-/// verification step is pending.  **Do not use in production.**
 pub use verifier::{
     EatClaims, PolicyEngine, QuoteVerifier, RevocationProvider, VerificationError,
     VerificationResult,

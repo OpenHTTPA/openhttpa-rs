@@ -17,6 +17,16 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Client attestation works with real hardware.** The server passed client quotes to the verifier
   without their report data, so every TDX, SEV-SNP and MAA verifier refused them. Mock verifiers
   don't check it, which hid the problem. The server now fills it in from its own transcript.
+- **⚠️ BREAKING: NVIDIA GPU attestation is real now.** Release builds of `NvidiaGpuTeeProvider`
+  needed an outside agent that we never shipped, and `NvidiaRemoteVerifier` spoke an old API at an old
+  address, so no real GPU could pass. The provider now reads evidence from the NVIDIA driver, and the
+  verifier uses NVIDIA's current service. Tested on an H100 in a GCP TDX guest. `NvidiaGpuEvidence`
+  has new fields, `NvidiaRemoteVerifier::new` takes no arguments, and `NvidiaGpuVerifier`, which could
+  only check mock quotes, is gone.
+- **A GPU quote alone is never enough.** Clients and servers refuse a quote set without a CPU TEE quote,
+  and `detect_best_provider` no longer prefers a GPU over the CPU TEE.
+- **Clients can require server quote types.** Without `required_server_quote_types`, a server could leave
+  out its GPU quote and still be accepted on the CPU quote.
 - **TDX quotes contain the requested report data.** The provider passed hex to a library that expects
   base64, so quotes were bound to other bytes and verification failed. It now uses the kernel's
   `configfs-tsm` interface, which needs Linux 6.7 or later, and the `tdx_attest` dependency is gone.

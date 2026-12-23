@@ -158,12 +158,12 @@ ifeq ($(OS),Darwin)
         ZK_GPU_FEATURE := $(OPENHTTPA_ZK_GPU)
     endif
 
-    FEATURES := mock,nvidia_gpu
+    FEATURES := mock,nvidia_gpu,nvidia_nras
     ifneq ($(ZK_GPU_FEATURE),)
         FEATURES := $(FEATURES),$(ZK_GPU_FEATURE)
     endif
     # For clippy/docs, we prefer a stable baseline unless explicitly testing GPU code
-    CLIPPY_FEATURES := --features mock,nvidia_gpu,ita,maa
+    CLIPPY_FEATURES := --features mock,nvidia_gpu,nvidia_nras,ita,maa
     ifneq ($(ZK_GPU_FEATURE),)
         # Only add ZK GPU to clippy if we are explicitly building ZK
         ifeq ($(OPENHTTPA_SKIP_ZK_BUILD),0)
@@ -194,13 +194,13 @@ else
     endif
 
     # Exclude broken 'sgx' feature from automated CI checks for now
-    FEATURES := mock,tdx,sev_snp,trustzone,nvidia_gpu
+    FEATURES := mock,tdx,sev_snp,trustzone,nvidia_gpu,nvidia_nras
     ifneq ($(ZK_GPU_FEATURE),)
         FEATURES := $(FEATURES),$(ZK_GPU_FEATURE)
     endif
 
     # Core features that are safe for all runners
-    BASE_CLIPPY_FEATURES := mock,tdx,sev_snp,trustzone,nvidia_gpu,ita,maa
+    BASE_CLIPPY_FEATURES := mock,tdx,sev_snp,trustzone,nvidia_gpu,nvidia_nras,ita,maa
     CLIPPY_FEATURES := --features $(BASE_CLIPPY_FEATURES)
     ifneq ($(ZK_GPU_FEATURE),)
         # Only add ZK GPU to clippy if we are explicitly building ZK

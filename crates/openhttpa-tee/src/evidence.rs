@@ -53,13 +53,43 @@ pub struct TpmEvidence {
     pub aik_cert_uri: Option<String>,
 }
 
-/// Detailed attestation evidence for NVIDIA Hopper GPUs (H100/H200).
+/// Attestation evidence for NVIDIA GPUs in confidential computing mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NvidiaGpuEvidence {
-    /// The Runtime Immutable Measurement (RIM) report from the GPU.
-    pub rim_report: Bytes,
-    /// URI pointing to the NVIDIA GPU device certificate chain.
-    pub gpu_cert_uri: Option<String>,
+    /// JSON-encoded [`NvidiaGpuEvidenceList`].
+    pub evidence: Bytes,
+}
+
+/// What an `nvidia_gpu` quote carries: every GPU's signed report, in the field
+/// layout NVIDIA's attestation service takes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvidiaGpuEvidenceList {
+    /// GPU architecture as NVIDIA spells it, e.g. `HOPPER`.
+    pub arch: String,
+    /// One entry per GPU.
+    pub evidence_list: Vec<NvidiaDeviceEvidence>,
+}
+
+/// Evidence from one GPU.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvidiaDeviceEvidence {
+    /// The report signed by the GPU, in Base64.
+    pub evidence: String,
+    /// The GPU's attestation certificate chain (PEM), in Base64.
+    pub certificate: String,
+}
+
+/// The nonce a GPU signs for a session. GPUs take 32 bytes and `OpenHTTPA`
+/// report data has 64, so it is `SHA-256("openhttpa/nvidia-gpu/v1" || report_data)`.
+#[must_use]
+pub fn nvidia_gpu_nonce(report_data: &[u8; 64]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"openhttpa/nvidia-gpu/v1");
+    hasher.update(report_data);
+    hasher.finalize().into()
 }
 
 /// Detailed attestation evidence for AWS Nitro Enclaves.
@@ -148,9 +178,9 @@ impl AttestationEvidence {
             Self::NvidiaGpu(e) => AttestQuote {
                 quote_type: QuoteType::NvidiaGpu,
                 format: openhttpa_proto::QuoteFormat::default(),
-                raw: e.rim_report.clone(),
+                raw: e.evidence.clone(),
                 qudd,
-                collateral_uris: e.gpu_cert_uri.clone().into_iter().collect(),
+                collateral_uris: vec![],
             },
             Self::AwsNitro(e) => AttestQuote {
                 quote_type: QuoteType::AwsNitro,
@@ -204,7 +234,7 @@ impl AttestationEvidence {
             },
             Self::NvidiaGpu(_) => EatClaims {
                 tee_class: Some(TeeClass::NvidiaGpu),
-                hwmodel: Some("NVIDIA Hopper GPU".to_owned()),
+                hwmodel: Some("NVIDIA GPU".to_owned()),
                 oemid: Some("NVIDIA".to_owned()),
                 ..Default::default()
             },

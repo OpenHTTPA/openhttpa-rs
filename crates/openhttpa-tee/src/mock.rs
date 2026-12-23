@@ -255,8 +255,7 @@ impl TeeAdapter for MockTeeProvider {
             })),
             QuoteType::NvidiaGpu => Ok(AttestationEvidence::NvidiaGpu(
                 crate::evidence::NvidiaGpuEvidence {
-                    rim_report: Bytes::from(hash.to_vec()),
-                    gpu_cert_uri: Some("https://mock.attestation/nvidia/gpu/cert".to_owned()),
+                    evidence: Bytes::from(hash.to_vec()),
                 },
             )),
             _ => Ok(AttestationEvidence::Mock(Bytes::from(hash.to_vec()))),

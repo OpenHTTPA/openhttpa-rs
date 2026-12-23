@@ -3,7 +3,6 @@
 
 use openhttpa_client::OpenHttpaClient;
 use openhttpa_tee::mock::MockTeeProvider;
-use openhttpa_tee::nvidia_gpu::NvidiaGpuTeeProvider;
 use std::sync::Arc;
 
 use openhttpa_headers::attest_headers::{AtHsRequestHeaders, AtHsResponseHeaders};
@@ -90,9 +89,11 @@ impl AttestTransport for DummyTransport {
 
 #[tokio::test]
 async fn test_composite_attestation_full_handshake() {
-    // 1. Setup Composite TeeProvider (Mock TDX + Simulated NVIDIA GPU)
+    // 1. Setup Composite TeeProvider (mock CPU TEE + mock NVIDIA GPU)
     let tdx_provider = Arc::new(MockTeeProvider::default());
-    let gpu_provider = Arc::new(NvidiaGpuTeeProvider);
+    let gpu_provider = Arc::new(MockTeeProvider::with_override(
+        openhttpa_proto::QuoteType::NvidiaGpu,
+    ));
 
     // 2. Setup Client with ergonomic builder
     let client = OpenHttpaClient::builder()

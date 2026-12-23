@@ -219,16 +219,8 @@ pub fn detect_best_provider(config: &TeeConfig) -> Result<Arc<dyn TeeProvider>, 
         return select_by_type(pref_type, config.allow_mock);
     }
 
-    // 3. Priority-based detection
-
-    #[cfg(feature = "nvidia_gpu")]
-    {
-        let p = crate::nvidia_gpu::NvidiaGpuTeeProvider;
-        if TeeAdapter::is_available(&p) {
-            tracing::info!("Detected NVIDIA GPU TEE");
-            return Ok(Arc::new(p));
-        }
-    }
+    // 3. Priority-based detection. GPUs are left out: they can't attest the
+    // software on their own, so they only join in `detect_all_providers`.
 
     #[cfg(feature = "tdx")]
     {
@@ -424,14 +416,6 @@ pub fn detect_all_providers(config: &TeeConfig) -> Result<CompositeTeeProvider, 
 
     let mut providers: Vec<Arc<dyn TeeProvider>> = Vec::new();
 
-    #[cfg(feature = "nvidia_gpu")]
-    {
-        let p = crate::nvidia_gpu::NvidiaGpuTeeProvider;
-        if TeeAdapter::is_available(&p) {
-            providers.push(Arc::new(p));
-        }
-    }
-
     #[cfg(feature = "tdx")]
     {
         let p = crate::tdx::TdxTeeProvider;
@@ -476,6 +460,16 @@ pub fn detect_all_providers(config: &TeeConfig) -> Result<CompositeTeeProvider, 
     {
         let p = crate::trustzone::TrustZoneTeeProvider;
         if TeeProvider::is_available(&p) {
+            providers.push(Arc::new(p));
+        }
+    }
+
+    // Last, because the first quote is the primary one, and only next to a CPU
+    // TEE: a GPU quote doesn't cover the software that holds the session key.
+    #[cfg(feature = "nvidia_gpu")]
+    if !providers.is_empty() {
+        let p = crate::nvidia_gpu::NvidiaGpuTeeProvider;
+        if TeeAdapter::is_available(&p) {
             providers.push(Arc::new(p));
         }
     }

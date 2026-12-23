@@ -22,10 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "https://portal.trustauthority.intel.com".to_owned());
     let ita_verifier = Arc::new(ItaVerifier::new(ita_api_key, ita_endpoint.clone()));
 
-    // 2. Configure NVIDIA Remote Attestation Service (NRAS) Verifier from environment
-    let nras_endpoint = env::var("OPENHTTPA_NRAS_ENDPOINT")
-        .unwrap_or_else(|_| "https://nras.nvidia.com/v1".to_owned());
-    let nras_verifier = Arc::new(NvidiaRemoteVerifier::new(nras_endpoint.clone()));
+    // 2. NVIDIA Remote Attestation Service (NRAS) verifier. The endpoint is fixed.
+    let nras_verifier = Arc::new(NvidiaRemoteVerifier::new());
 
     // 3. Create the Handshake Executor
     let _executor = AtHsExecutor::with_config(
@@ -37,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("`OpenHTTPA` Server configured for Azure/NVIDIA Deployment:");
     println!("  - Intel Host Verifier:  {}", ita_endpoint);
-    println!("  - NVIDIA GPU Verifier: {}", nras_endpoint);
+    println!("  - NVIDIA GPU Verifier: NRAS");
     println!("\nReady to accept multi-TEE handshakes.");
 
     // The handler would then be used in your Axum/Tonic server:
