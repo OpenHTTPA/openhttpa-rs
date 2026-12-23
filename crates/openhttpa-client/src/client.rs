@@ -116,6 +116,7 @@ pub struct OpenHttpaClient {
     pub(crate) verifier: Arc<dyn QuoteVerifier>,
     pub(crate) transport: Option<Arc<dyn AttestTransport>>,
     pub(crate) strict_attestation: bool,
+    pub(crate) required_server_quote_types: Vec<openhttpa_proto::QuoteType>,
     pub(crate) require_preflight: bool,
     pub(crate) server_identity_pub: Option<Vec<u8>>,
     pub(crate) cipher_suite: CipherSuite,
@@ -484,12 +485,17 @@ impl OpenHttpaClient {
     ) -> Result<Option<openhttpa_proto::VerificationResult>, ClientError> {
         let mut composite_result: Option<openhttpa_proto::VerificationResult> = None;
         if resp_hdrs.quotes.is_empty() {
-            if self.strict_attestation {
+            if self.strict_attestation || !self.required_server_quote_types.is_empty() {
                 return Err(ClientError::Attestation(
                     "server attestation required but missing".to_owned(),
                 ));
             }
         } else {
+            openhttpa_core::handshake::check_quote_types(
+                &resp_hdrs.quotes,
+                &self.required_server_quote_types,
+            )
+            .map_err(|e| ClientError::Attestation(format!("server evidence rejected: {e}")))?;
             for quote in &resp_hdrs.quotes {
                 let mut report_data = [0u8; 64];
                 // T-10 Hardening: Prepend "openhttpa hs server" prefix.

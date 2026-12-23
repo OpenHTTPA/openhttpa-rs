@@ -33,6 +33,46 @@ use tracing::{debug, instrument};
 
 pub const SIG_ALG_ML_DSA_65: SigAlg = SigAlg::MlDsa65;
 
+/// Check which kinds of quote a peer sent, before verifying any of them.
+///
+/// A GPU quote proves that some genuine GPU signed the transcript. It says
+/// nothing about the software that holds the session key, so a set with only
+/// GPU quotes is always refused. If `required` is not empty, `quotes` must hold
+/// exactly one quote of each of those types and nothing else.
+///
+/// # Errors
+/// Returns a description of the first violation.
+pub fn check_quote_types(
+    quotes: &[AttestQuote],
+    required: &[openhttpa_proto::QuoteType],
+) -> Result<(), String> {
+    if !quotes.is_empty()
+        && quotes
+            .iter()
+            .all(|q| q.quote_type == openhttpa_proto::QuoteType::NvidiaGpu)
+    {
+        return Err("a GPU quote needs a CPU TEE quote next to it".to_owned());
+    }
+    if required.is_empty() {
+        return Ok(());
+    }
+    for (i, quote) in quotes.iter().enumerate() {
+        let kind = &quote.quote_type;
+        if !required.contains(kind) {
+            return Err(format!("unexpected quote type {kind:?}"));
+        }
+        if quotes[..i].iter().any(|q| q.quote_type == *kind) {
+            return Err(format!("duplicate quote type {kind:?}"));
+        }
+    }
+    required
+        .iter()
+        .find(|t| !quotes.iter().any(|q| q.quote_type == **t))
+        .map_or(Ok(()), |t| {
+            Err(format!("missing required quote type {t:?}"))
+        })
+}
+
 /// Domain separation prefix for server TEE quotes.
 pub const HS_SERVER_PREFIX: &[u8] = b"openhttpa hs server";
 /// Domain separation prefix for client TEE quotes.
@@ -374,43 +414,6 @@ impl AtHsExecutor {
         &self.required_client_quote_types
     }
 
-    /// Enforce [`Self::with_required_client_quote_types`] on a submitted bundle.
-    fn check_required_client_quote_types(
-        &self,
-        quotes: &[AttestQuote],
-    ) -> Result<(), HandshakeError> {
-        let required = &self.required_client_quote_types;
-        if required.is_empty() {
-            return Ok(());
-        }
-        if quotes.is_empty() {
-            return Err(HandshakeError::AttestationRequired);
-        }
-        let mut seen = Vec::with_capacity(quotes.len());
-        for quote in quotes {
-            if !required.contains(&quote.quote_type) {
-                return Err(HandshakeError::Attestation(format!(
-                    "unexpected client quote type {:?}",
-                    quote.quote_type
-                )));
-            }
-            if seen.contains(&quote.quote_type) {
-                return Err(HandshakeError::Attestation(format!(
-                    "duplicate client quote type {:?}",
-                    quote.quote_type
-                )));
-            }
-            seen.push(quote.quote_type.clone());
-        }
-        if let Some(missing) = required.iter().find(|t| !seen.contains(t)) {
-            return Err(HandshakeError::Attestation(format!(
-                "missing required client quote type {missing:?}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Enable ZK-proving for this executor.
     #[cfg(feature = "zk")]
     #[must_use]
     pub const fn with_zk(mut self, config: openhttpa_zk::ZkConfig) -> Self {
@@ -727,7 +730,11 @@ impl AtHsExecutor {
         let mut composite_result: Option<openhttpa_proto::VerificationResult> = None;
         // Fail closed on an empty or incomplete bundle when a quote-type
         // policy is configured (before any verifier runs).
-        self.check_required_client_quote_types(req.client_quotes)?;
+        if req.client_quotes.is_empty() && !self.required_client_quote_types.is_empty() {
+            return Err(HandshakeError::AttestationRequired);
+        }
+        check_quote_types(req.client_quotes, &self.required_client_quote_types)
+            .map_err(|e| HandshakeError::Attestation(format!("client evidence rejected: {e}")))?;
         // Early-exit when no quotes were submitted.
         if req.client_quotes.is_empty() {
             return Ok(None);
@@ -1328,6 +1335,31 @@ mod tests {
 
     /// Mutual-attestation policy: omission, duplicates, wrong and missing
     /// types are all denied before any verifier runs.
+    #[test]
+    fn quote_set_must_match_and_never_be_gpu_only() {
+        use openhttpa_proto::QuoteType;
+        let q = |t: &QuoteType| AttestQuote {
+            quote_type: t.clone(),
+            format: openhttpa_proto::QuoteFormat::default(),
+            raw: bytes::Bytes::new(),
+            qudd: bytes::Bytes::new(),
+            collateral_uris: vec![],
+        };
+        let (cpu, gpu) = (QuoteType::Tdx, QuoteType::NvidiaGpu);
+        let both = [cpu.clone(), gpu.clone()];
+
+        assert!(check_quote_types(&[q(&cpu)], &[]).is_ok());
+        assert!(check_quote_types(&[q(&gpu), q(&cpu)], &both).is_ok());
+
+        assert!(check_quote_types(&[q(&gpu)], &[]).is_err());
+        assert!(check_quote_types(&[q(&gpu), q(&gpu)], &[]).is_err());
+        assert!(check_quote_types(&[q(&gpu)], std::slice::from_ref(&gpu)).is_err());
+        assert!(check_quote_types(&[q(&cpu)], &both).is_err());
+        assert!(check_quote_types(&[], &both).is_err());
+        assert!(check_quote_types(&[q(&cpu), q(&gpu), q(&gpu)], &both).is_err());
+        assert!(check_quote_types(&[q(&cpu), q(&gpu)], &[cpu]).is_err());
+    }
+
     #[tokio::test]
     async fn required_client_quote_types_fail_closed() {
         use openhttpa_proto::QuoteType;

@@ -22,6 +22,7 @@ pub struct OpenHttpaClientBuilder {
     transport: Option<Arc<dyn AttestTransport>>,
     tee_config: Option<TeeConfig>,
     strict_attestation: bool,
+    required_server_quote_types: Vec<openhttpa_proto::QuoteType>,
     require_preflight: bool,
     oblivious_config: Option<ObliviousConfig>,
     server_identity_pub: Option<Vec<u8>>,
@@ -42,6 +43,7 @@ impl Default for OpenHttpaClientBuilder {
             // Fail closed by default: refuse unattested servers unless the
             // caller explicitly opts out via `.strict_attestation(false)`.
             strict_attestation: true,
+            required_server_quote_types: Vec::new(),
             require_preflight: false,
             oblivious_config: None,
             server_identity_pub: None,
@@ -114,6 +116,20 @@ impl OpenHttpaClientBuilder {
     #[must_use]
     pub fn transport(mut self, t: Arc<dyn AttestTransport>) -> Self {
         self.transport = Some(t);
+        self
+    }
+
+    /// Require exactly one server quote of each of these types, and no others.
+    ///
+    /// Set this whenever the server attests with more than one TEE, for example
+    /// `[QuoteType::Tdx, QuoteType::NvidiaGpu]`. Without it, a server that leaves
+    /// out its GPU quote is still accepted on its CPU quote.
+    #[must_use]
+    pub fn required_server_quote_types(
+        mut self,
+        types: impl IntoIterator<Item = openhttpa_proto::QuoteType>,
+    ) -> Self {
+        self.required_server_quote_types = types.into_iter().collect();
         self
     }
 
@@ -266,6 +282,7 @@ impl OpenHttpaClientBuilder {
             verifier,
             transport: Some(transport),
             strict_attestation: self.strict_attestation,
+            required_server_quote_types: self.required_server_quote_types,
             require_preflight: self.require_preflight,
             server_identity_pub: self.server_identity_pub,
             cipher_suite: self.cipher_suite,
