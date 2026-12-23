@@ -59,24 +59,36 @@ test.describe('HTTPA/3 0-RTT Resumption', () => {
     console.log(`Ticket retrieved (hex length: ${ticket_hex.length})`);
 
     console.log('--- Step 3: 0-RTT Resumption Flight ---');
-    // We send the ticket in the header. The server should restore the session
-    // using the Rtt0ResumptionLayer.
-    const rres = await request.get('/api/result', {
-      headers: {
-        'Attest-Ticket-Resumption': ticket_hex,
-        'Attest-Base-ID': base_id,
-      },
-    });
+    const resume = (extra: Record<string, string>) =>
+      request.get('/api/result', {
+        headers: {
+          'Attest-Ticket-Resumption': ticket_hex,
+          'Attest-Base-ID': base_id,
+          ...extra,
+        },
+      });
 
-    if (!rres.ok()) {
-      const errorText = await rres.text();
-      console.error('0-RTT Resumption failed:', errorText);
-    }
+    // ADR-006: each flight derives fresh keys from a 16-byte salt carried in
+    // Attest-Ticket. Without one the server must refuse.
+    expect((await resume({})).status()).toBe(401);
+
+    // nonce (u64) || mode 1 (0-RTT) || salt (16) || MAC (48). /api/result does
+    // not check the MAC, so a placeholder is enough here; rtt0_e2e.rs covers
+    // the authenticated flow.
+    const attestTicket = Buffer.concat([
+      Buffer.from('000000000000000101', 'hex'),
+      Buffer.from(randHex(16), 'hex'),
+      Buffer.alloc(48),
+    ]).toString('base64');
+    const rres = await resume({ 'Attest-Ticket': attestTicket });
 
     expect(rres.status()).toBe(200);
     const body = await rres.json();
     expect(body.ciphertext).toBeDefined();
     console.log('✓ 0-RTT Resumption successful: Server accepted ticket and restored session.');
+
+    // A ticket is single use: the same flight again is 425 Too Early.
+    expect((await resume({ 'Attest-Ticket': attestTicket })).status()).toBe(425);
   });
 
   test('0-RTT Resumption REJECTS invalid ticket', async ({ request }) => {

@@ -19,9 +19,9 @@ test.describe('OpenHTTPA Agent Server AIQL Policies', () => {
     const bypassCheckbox = page.getByLabel('Bypass Clarification');
     await expect(bypassCheckbox).not.toBeChecked();
 
-    // Verify TEE Identity
-    await page.getByRole('button', { name: 'Request & Verify TDX Quote' }).click();
-    await expect(page.getByText('Verified TDX TEE')).toBeVisible({ timeout: 5000 });
+    // Fetch the demo quote; the UI must say it is simulated
+    await page.getByRole('button', { name: 'Request Simulated TDX Quote' }).click();
+    await expect(page.getByText('Simulated quote (not verified)')).toBeVisible({ timeout: 5000 });
 
     // Dispatch
     await page.getByRole('button', { name: 'Dispatch Intent' }).click();
@@ -62,9 +62,9 @@ test.describe('OpenHTTPA Agent Server AIQL Policies', () => {
     // Set a policy ID just for coverage
     await page.getByPlaceholder('e.g. strict-financial-01').fill('policy-auto-01');
 
-    // Verify TEE Identity
-    await page.getByRole('button', { name: 'Request & Verify TDX Quote' }).click();
-    await expect(page.getByText('Verified TDX TEE')).toBeVisible({ timeout: 5000 });
+    // Fetch the demo quote; the UI must say it is simulated
+    await page.getByRole('button', { name: 'Request Simulated TDX Quote' }).click();
+    await expect(page.getByText('Simulated quote (not verified)')).toBeVisible({ timeout: 5000 });
 
     // Dispatch
     await page.getByRole('button', { name: 'Dispatch Intent' }).click();
@@ -90,9 +90,9 @@ test.describe('OpenHTTPA Agent Server AIQL Policies', () => {
     // Select Simulated TEE posture
     await page.locator('select').selectOption('SimulatedTee');
 
-    // Verify TEE Identity
-    await page.getByRole('button', { name: 'Request & Verify TDX Quote' }).click();
-    await expect(page.getByText('Verified TDX TEE')).toBeVisible({ timeout: 5000 });
+    // Fetch the demo quote; the UI must say it is simulated
+    await page.getByRole('button', { name: 'Request Simulated TDX Quote' }).click();
+    await expect(page.getByText('Simulated quote (not verified)')).toBeVisible({ timeout: 5000 });
 
     // Dispatch
     await page.getByRole('button', { name: 'Dispatch Intent' }).click();

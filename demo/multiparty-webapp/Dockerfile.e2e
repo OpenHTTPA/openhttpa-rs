@@ -1,5 +1,5 @@
 # Stage 1: Build the Wasm binary.
-FROM rust:1.91-slim-bookworm AS wasm-builder
+FROM rust:1.99-slim-bookworm AS wasm-builder
 
 # Install wasm-pack and the wasm32 target.
 RUN rustup target add wasm32-unknown-unknown \

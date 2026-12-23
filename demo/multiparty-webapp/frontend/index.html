@@ -91,7 +91,8 @@
           <span class="eco-text">
             Integrated in production by
             <a href="https://xaitee.com" target="_blank" rel="noopener noreferrer">Xaitee</a>
-            for hardware-attested, post-quantum confidential computing and zero-trust AI infrastructure.
+            for hardware-attested, post-quantum confidential computing and zero-trust AI
+            infrastructure.
           </span>
         </div>
 
@@ -577,9 +578,9 @@
         <h2>Header Wire Format</h2>
         <p class="sintro">
           All <code>Attest-*</code> headers conform to
-          <strong>RFC 9651 Structured Field Values</strong> (obsoleting RFC 8941). Binary payloads use the SFV
-          <em>Byte Sequence</em> type: base64url (no padding) wrapped in <code>:</code> delimiters.
-          Select a tab to explore each protocol phase.
+          <strong>RFC 9651 Structured Field Values</strong> (obsoleting RFC 8941). Binary payloads
+          use the SFV <em>Byte Sequence</em> type: base64url (no padding) wrapped in
+          <code>:</code> delimiters. Select a tab to explore each protocol phase.
         </p>
 
         <div class="rev" style="margin-bottom: 2rem">
@@ -1161,8 +1162,8 @@
             </div>
             <h3 style="margin-bottom: 0.8rem">Internet-Draft (draft-02)</h3>
             <p style="font-size: 0.78rem; color: var(--muted); margin-bottom: 1.2rem">
-              The authoritative specification for the OpenHTTPA wire format, SIGMA-I handshake,
-              FIPS 203/204 PQC profiles, and RFC 9651 SFV header definitions.
+              The authoritative specification for the OpenHTTPA wire format, SIGMA-I handshake, FIPS
+              203/204 PQC profiles, and RFC 9651 SFV header definitions.
             </p>
             <a
               href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/docs/ietf/draft-openhttpa-protocol-02.md"
@@ -1600,9 +1601,9 @@
         <div class="slabel">Web3 & Bitcoin Bridge</div>
         <h2>Confidential Oracle Bridge</h2>
         <p class="sintro">
-          Bridge off-chain Web2 data (market prices, weather, APIs) trustlessly to smart contracts.
-          Data is fetched inside a TEE and mathematically bound to a TEE quote and ZK proof for
-          on-chain verification.
+          Bridge off-chain Web2 data (market prices, weather, APIs) for use by smart contracts. Data
+          is fetched inside a TEE and bound to a TEE quote that can be verified off-chain. On-chain
+          verification is not implemented yet.
         </p>
 
         <div class="demo-grid">
@@ -3440,7 +3441,7 @@
 
       function showBridgeContract() {
         alert(
-          'EVM Verifier: OpenHttpaOracleVerifier.sol\nBitcoin Script: Taproot Commitment (BitVM compatible)\n\nBoth available in the repository at /crates/openhttpa-contract/',
+          'EVM interface: OpenHttpaVerifier.sol (rejects every payload; on-chain verification is not implemented)\nBitcoin Script: Taproot Commitment (BitVM compatible)\n\nBoth available in the repository at /crates/openhttpa-contract/',
         );
       }
 
@@ -3474,17 +3475,38 @@
     <footer class="main-footer">
       <div class="sw">
         <p class="f-copy">
-          &copy; 2026 The OpenHTTPA Foundation (openhttpa.org) &middot; Attestation-First Application
-          Layer Protocol &middot;
+          &copy; 2026 The OpenHTTPA Foundation (openhttpa.org) &middot; Attestation-First
+          Application Layer Protocol &middot;
           <span id="tee-status-marker" class="footer-marker"></span>
         </p>
         <p class="f-links">
           Released under Apache-2.0 OR MIT &middot;
-          <a href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/API.md" target="_blank" rel="noopener noreferrer">Technical Specification</a> &middot;
-          <a href="https://www.rfc-editor.org/rfc/rfc9651" target="_blank" rel="noopener noreferrer">RFC 9651</a> &middot;
-          <a href="https://github.com/OpenHTTPA/openhttpa-rs" target="_blank" rel="noopener noreferrer">GitHub</a> &middot;
-          <a href="https://xaitee.com" target="_blank" rel="noopener noreferrer">Integrated by Xaitee</a> &middot;
-          <a href="https://openhttpa.org" target="_blank" rel="noopener noreferrer">Foundation Site</a> &middot;
+          <a
+            href="https://github.com/OpenHTTPA/openhttpa-rs/blob/main/API.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Technical Specification</a
+          >
+          &middot;
+          <a href="https://www.rfc-editor.org/rfc/rfc9651" target="_blank" rel="noopener noreferrer"
+            >RFC 9651</a
+          >
+          &middot;
+          <a
+            href="https://github.com/OpenHTTPA/openhttpa-rs"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub</a
+          >
+          &middot;
+          <a href="https://xaitee.com" target="_blank" rel="noopener noreferrer"
+            >Integrated by Xaitee</a
+          >
+          &middot;
+          <a href="https://openhttpa.org" target="_blank" rel="noopener noreferrer"
+            >Foundation Site</a
+          >
+          &middot;
           <a href="mailto:info@openhttpa.org">Contact Us</a>
         </p>
       </div>

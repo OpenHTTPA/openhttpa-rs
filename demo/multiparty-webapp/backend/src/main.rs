@@ -57,6 +57,7 @@ struct DemoState {
     ws_state: Arc<AttestWsState<WsChatHandler>>,
     preflight_state: Arc<PreflightHandlerState>,
     tee_type: openhttpa_proto::QuoteType,
+    tee_is_mock: bool,
     identity_key: Arc<openhttpa_crypto::pqc::MlDsaKeyPair>,
     oracle_node: Arc<openhttpa_oracle::oracle::OracleNode>,
     ticket_engine: Arc<openhttpa_core::session::ticket::TicketEngine>,
@@ -88,17 +89,19 @@ impl Default for DemoState {
         let aths_executor = Arc::new(aths_executor);
 
         // Use auto-detection for the TEE provider.
-        // For the demo, we allow fallback to Mock but will flag it in the UI.
+        // Debug builds may fall back to Mock, flagged in the UI. Release builds
+        // reject `allow_mock` outright, so asking for it would hide real hardware.
         let tee_config = TeeConfig {
-            allow_mock: true,
+            allow_mock: cfg!(debug_assertions),
             ..Default::default()
         };
-        let tee_provider =
-            detect_best_provider(&tee_config).expect("TEE detection failed even with mock enabled");
+        let tee_provider = detect_best_provider(&tee_config).expect("no usable TEE provider");
 
         // For the demo/test environment, we always want a composite CPU+GPU view if possible.
         // If we are in mock mode, we force a composite of TDX + NVIDIA GPU.
-        let composite_tee = if tee_provider.quote_type() == openhttpa_proto::QuoteType::Mock {
+        // Record this before the relabelling below, which makes `tee_type` say TDX.
+        let tee_is_mock = tee_provider.quote_type() == openhttpa_proto::QuoteType::Mock;
+        let composite_tee = if tee_is_mock {
             Arc::new(openhttpa_tee::provider::CompositeTeeProvider::new(vec![
                 Arc::new(openhttpa_tee::mock::MockTeeProvider::with_override(
                     openhttpa_proto::QuoteType::Tdx,
@@ -154,6 +157,7 @@ impl Default for DemoState {
             ws_state,
             preflight_state,
             tee_type,
+            tee_is_mock,
             identity_key: identity_key.clone(),
             oracle_node: Arc::new(openhttpa_oracle::oracle::OracleNode::new(
                 composite_tee.clone(),
@@ -320,7 +324,7 @@ async fn health(State(state): State<AppState>) -> Response {
         Json(serde_json::json!({
             "status": "ok",
             "tee": state.tee_type.to_string(),
-            "is_mock": state.tee_type == openhttpa_proto::QuoteType::Mock,
+            "is_mock": state.tee_is_mock,
             "pqc_pub_key": hex::encode(&state.identity_key.public_key),
         })),
     )
@@ -330,7 +334,7 @@ async fn health(State(state): State<AppState>) -> Response {
 async fn status(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "tee_type": state.tee_type.to_string(),
-        "is_mock": state.tee_type == openhttpa_proto::QuoteType::Mock,
+        "is_mock": state.tee_is_mock,
         "registry_size": state.registry.len(),
         "party_count": state.parties.read().expect("Lock poisoned").len(),
     }))
@@ -1224,6 +1228,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// The mock is relabelled as TDX for the composite view. The UI shows
+    /// "Hardware Verified" unless `is_mock` is still reported.
+    #[tokio::test]
+    async fn mock_tee_is_never_reported_as_hardware() {
+        let app = make_app().await;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["is_mock"], true, "{json}");
     }
 
     #[tokio::test]

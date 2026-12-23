@@ -1,7 +1,7 @@
 # Dockerfile for OpenHTTPA Bindings Examples
 # Provides Rust, Go, Node.js, and Python in a single environment.
 
-FROM rust:1.88-slim AS chef
+FROM rust:1.99-slim-bookworm AS chef
 RUN cargo install --locked cargo-chef
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 # Build Environment Hardening

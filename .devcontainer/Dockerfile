@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/devcontainers/rust:1-1.88-bookworm
+FROM mcr.microsoft.com/devcontainers/rust:1-bookworm
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
