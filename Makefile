@@ -553,12 +553,12 @@ example-attestation: ## Run the remote attestation config example
 
 .PHONY: example-oblivious
 example-oblivious: ## Run the full oblivious client example
-	+cargo run --example full_oblivious_client -p openhttpa-client
+	+cargo run --example full_oblivious_client -p openhttpa-client --features mock
 
 # Individual Rust examples (crates)
 .PHONY: example-gpu
 example-gpu: ## Run the NVIDIA GPU attestation example
-	+cargo run --example nvidia_gpu_attestation -p openhttpa-client --features nvidia_gpu
+	+cargo run --example nvidia_gpu_attestation -p openhttpa-client --features mock,nvidia_gpu
 
 .PHONY: example-hub
 example-hub: ## Run the attestation hub server example (timeout 5s)
@@ -571,7 +571,7 @@ example-federation: ## Run the autonomous cross-vendor federation demo
 
 .PHONY: example-orchestration
 example-orchestration: ## Run the agent orchestration example
-	+cargo run --example orchestration -p openhttpa-a2a
+	+cargo run --example orchestration -p openhttpa-a2a --features openhttpa-client/mock
 
 .PHONY: example-oracle
 example-oracle: ## Run the Web3 Oracle integration tests

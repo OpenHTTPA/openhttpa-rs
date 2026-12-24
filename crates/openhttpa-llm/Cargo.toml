@@ -38,6 +38,8 @@ strum               = { workspace = true, features = ["derive"] }
 candle-core         = "0.11.1"
 
 [dev-dependencies]
+openhttpa-server = { workspace = true }
+openhttpa-tee = { workspace = true, features = ["mock"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 openhttpa-headers = { workspace = true }
 openhttpa-transport = { workspace = true }

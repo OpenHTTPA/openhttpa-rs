@@ -40,11 +40,6 @@ pub struct ConfidentialLlmClient {
     session: Arc<tokio::sync::RwLock<Option<AttestSession>>>,
     model: String,
     inference_path: String,
-    /// If true, bypasses OPENHTTPA encryption for testing.
-    // LLM-BYPASS-01: field is intentionally private; use `with_bypass()` (cfg(test) only).
-    // A public field would allow any caller to silently disable attestation-protected
-    // encryption by direct assignment without going through the documented builder API.
-    bypass_attestation: bool,
 }
 
 impl ConfidentialLlmClient {
@@ -68,15 +63,7 @@ impl ConfidentialLlmClient {
             session: Arc::new(tokio::sync::RwLock::new(Some(session))),
             model: model.to_string(),
             inference_path: inference_path.to_string(),
-            bypass_attestation: false,
         })
-    }
-
-    /// Enable bypass mode for testing (no OPENHTTPA encryption).
-    #[must_use]
-    pub const fn with_bypass(mut self) -> Self {
-        self.bypass_attestation = true;
-        self
     }
 
     /// Build a client and immediately perform the attestation handshake.
@@ -97,25 +84,12 @@ impl ConfidentialLlmClient {
         let body_bytes =
             serde_json::to_vec(&req_body).map_err(|e| LlmError::InvalidResponse(e.to_string()))?;
 
-        // Send via attested session or bypass for testing.
-        let resp_bytes = if self.bypass_attestation {
-            let req = reqwest::Client::new()
-                .post(format!("http://127.0.0.1:8080{}", self.inference_path))
-                .json(&req_body)
-                .send()
-                .await
-                .map_err(|e| LlmError::Transport(e.to_string()))?;
-            req.bytes()
-                .await
-                .map_err(|e| LlmError::Transport(e.to_string()))?
-                .to_vec()
-        } else {
-            let session = self.ensure_session().await?;
-            self.httpa_client
-                .trusted_request(&session, "POST", &self.inference_path, &body_bytes)
-                .await
-                .map_err(|e| LlmError::Transport(e.to_string()))?
-        };
+        let session = self.ensure_session().await?;
+        let resp_bytes = self
+            .httpa_client
+            .trusted_request(&session, "POST", &self.inference_path, &body_bytes)
+            .await
+            .map_err(|e| LlmError::Transport(e.to_string()))?;
 
         // Parse OpenAI-compatible response.
         if resp_bytes.is_empty() {
@@ -146,14 +120,9 @@ impl ConfidentialLlmClient {
             let receipt: openhttpa_zk::prover::Receipt = serde_json::from_slice(&proof_bytes)
                 .map_err(|e| LlmError::InvalidResponse(format!("invalid proof format: {e}")))?;
 
-            let transcript_hash = if self.bypass_attestation {
-                [0x42u8; 48]
-            } else {
-                let session = self.ensure_session().await?;
-                session
-                    .peek_keys(|keys| keys.transcript_hash)
-                    .map_err(|e| LlmError::Inference(format!("session keys unavailable: {e}")))?
-            };
+            let transcript_hash = session
+                .peek_keys(|keys| keys.transcript_hash)
+                .map_err(|e| LlmError::Inference(format!("session keys unavailable: {e}")))?;
 
             match openhttpa_zk::verifier::ZkVerifier::verify(&receipt, &transcript_hash) {
                 Ok(output) => {
@@ -175,7 +144,7 @@ impl ConfidentialLlmClient {
                     }
                     tracing::info!(
                         model = %self.model,
-                        "AI Provenance Verified: Output is cryptographically bound to model weights."
+                        "AI provenance proof verified for this model name, input and output"
                     );
                 }
                 Err(e) => return Err(LlmError::Inference(format!("ZK verification failed: {e}"))),
@@ -292,7 +261,6 @@ pub struct ConfidentialLlmClientBuilder {
     inference_path: Option<String>,
     tee_providers: Vec<Arc<dyn openhttpa_tee::provider::TeeProvider>>,
     verifier: Option<Arc<dyn openhttpa_attestation::QuoteVerifier>>,
-    bypass_attestation: bool,
 }
 
 impl ConfidentialLlmClientBuilder {
@@ -334,13 +302,6 @@ impl ConfidentialLlmClientBuilder {
         self
     }
 
-    /// Enable bypass mode for testing (no OPENHTTPA encryption).
-    #[must_use]
-    pub const fn with_bypass(mut self) -> Self {
-        self.bypass_attestation = true;
-        self
-    }
-
     /// Build the client.  Performs the initial attestation handshake.
     ///
     /// # Panics
@@ -379,22 +340,16 @@ impl ConfidentialLlmClientBuilder {
                 .map_err(|e| LlmError::Handshake(e.to_string()))?,
         );
 
-        let session_lock = if self.bypass_attestation {
-            Arc::new(tokio::sync::RwLock::new(None))
-        } else {
-            let session = httpa_client
-                .attest_handshake()
-                .await
-                .map_err(|e| LlmError::Handshake(e.to_string()))?;
-            Arc::new(tokio::sync::RwLock::new(Some(session)))
-        };
+        let session = httpa_client
+            .attest_handshake()
+            .await
+            .map_err(|e| LlmError::Handshake(e.to_string()))?;
 
         Ok(ConfidentialLlmClient {
             httpa_client,
-            session: session_lock,
+            session: Arc::new(tokio::sync::RwLock::new(Some(session))),
             model,
             inference_path,
-            bypass_attestation: self.bypass_attestation,
         })
     }
 }
@@ -406,7 +361,7 @@ mod tests {
     use sha2::Digest;
 
     struct DummyTransport {
-        sessions: Arc<dashmap::DashMap<String, openhttpa_crypto::hkdf::SessionKeys>>,
+        sessions: Arc<dashmap::DashMap<String, openhttpa_core::session::AttestSession>>,
     }
     impl openhttpa_transport::connection::AttestTransport for DummyTransport {
         #[allow(clippy::too_many_lines)]
@@ -465,7 +420,18 @@ mod tests {
                         &transcript_hash,
                     )
                     .unwrap();
-                    self.sessions.insert(base_id.to_string(), keys);
+                    self.sessions.insert(
+                        base_id.to_string(),
+                        openhttpa_core::session::AttestSession::new(
+                            base_id.clone(),
+                            openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384,
+                            openhttpa_proto::ProtocolVersion::V2,
+                            keys,
+                            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+                            openhttpa_core::session::ReplayStrategy::default(),
+                            None,
+                        ),
+                    );
 
                     let resp_hdrs = openhttpa_headers::attest_headers::AtHsResponseHeaders {
                         cipher_suite: openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384,
@@ -512,57 +478,23 @@ mod tests {
                             "invalid Attest-Base-ID header value: {e}"
                         ))
                     })?;
-                let keys = self.sessions.get(base_id_str).ok_or_else(|| {
-                    openhttpa_transport::connection::SendError::Protocol(format!(
-                        "no active session for Attest-Base-ID '{base_id_str}'"
-                    ))
-                })?;
-
+                let session = self.sessions.get(base_id_str).unwrap().clone();
+                let request = openhttpa_headers::decode_attest_ticket(&req.headers)
+                    .unwrap()
+                    .nonce;
                 let res_body = ::serde_json::json!({ "id": "chat-123", "object": "chat.completion", "created": 123_456_789, "model": "mock-model", "choices": [{ "index": 0, "message": { "role": "assistant", "content": "Mock reply" } }] });
-                let mut data = serde_json::to_vec(&res_body).map_err(|e| {
+                let data = serde_json::to_vec(&res_body).map_err(|e| {
                     openhttpa_transport::connection::SendError::Protocol(e.to_string())
                 })?;
 
-                let counter = 1u64;
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes.copy_from_slice(&keys.server_write_iv);
-                let count_bytes = counter.to_be_bytes();
-                for (i, b) in count_bytes.iter().enumerate() {
-                    nonce_bytes[4 + i] ^= b;
-                }
-                let aead_nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&nonce_bytes)
-                    .map_err(|_| {
-                        openhttpa_transport::connection::SendError::Protocol(
-                            "nonce length invariant violated".into(),
-                        )
-                    })?;
-
-                let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-                aad.extend_from_slice(base_id_str.as_bytes());
-
-                let key = openhttpa_crypto::aead::AeadKey::new(
-                    openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                    &keys.server_write_key,
-                )
-                .map_err(|e| {
-                    openhttpa_transport::connection::SendError::Protocol(format!(
-                        "AEAD key setup failed: {e}"
-                    ))
-                })?;
-                drop(keys);
-                key.seal_in_place(&aead_nonce, &aad, &mut data)
-                    .map_err(|e| {
-                        openhttpa_transport::connection::SendError::Protocol(format!(
-                            "encryption failed: {e:?}"
-                        ))
-                    })?;
-
+                let (nonce, data) = session.seal_response(request, &data).unwrap();
                 Ok(openhttpa_transport::connection::TransportResponse {
                     status: http::StatusCode::OK,
                     headers: http::HeaderMap::new(),
                     body: openhttpa_transport::connection::full_body(
                         serde_json::to_vec(&::serde_json::json!({
-                            "ciphertext": hex::encode(data)
+                            "nonce": nonce,
+                        "ciphertext": hex::encode(data)
                         }))
                         .unwrap_or_default(),
                     ),
@@ -716,24 +648,5 @@ mod tests {
         let (_, _, h1) = ConfidentialLlmClient::compute_vai_hashes("model", &msgs, "response A");
         let (_, _, h2) = ConfidentialLlmClient::compute_vai_hashes("model", &msgs, "response B");
         assert_ne!(h1, h2);
-    }
-
-    // ── Builder defaults ──────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn builder_with_bypass_skips_attestation() {
-        // A builder in bypass mode should build successfully without a live server.
-        let client = ConfidentialLlmClientBuilder::default()
-            .server_uri("http://127.0.0.1:8080".parse().unwrap())
-            .model("test-model")
-            .inference_path("/v1/chat/completions")
-            .verifier(std::sync::Arc::new(
-                openhttpa_attestation::MockVerifier::default(),
-            ))
-            .with_bypass()
-            .build()
-            .await
-            .unwrap();
-        assert!(client.bypass_attestation);
     }
 }
