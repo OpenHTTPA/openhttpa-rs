@@ -1,290 +1,117 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright 2026 The `OpenHTTPA` Foundation (openhttpa.org)
 
-//! Azure Managed Attestation (MAA) quote verifier.
+//! Azure Attestation (MAA) verifier for TDX and SGX quotes.
 //!
-//! Submits the raw quote to an MAA endpoint and verifies the resulting JWT
-//! signature against the MAA JWKS endpoint before extracting claims.
+//! The quote goes to the configured MAA instance, whose signed token is then
+//! checked against the relying party's measurements ([`crate::token`]).
 
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use base64ct::{Base64UrlUnpadded, Encoding as _};
+use jsonwebtoken::Algorithm;
+use openhttpa_proto::AttestQuote;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
-use base64ct::{Base64, Base64UrlUnpadded, Encoding as _};
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
-use tracing::debug;
+use crate::token::{
+    self, Appraisal, HardwareQuote, SigningKeys, Tee, TokenPolicy, flag_claim, hex_claim,
+};
+use crate::verifier::{QuoteVerifier, VerificationError, VerificationResult};
 
-#[cfg(feature = "maa")]
-use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation, decode_header};
+/// Offset of `REPORTDATA` in an SGX quote: 48-byte header, then the last 64
+/// bytes of the 384-byte report body.
+const SGX_REPORT_DATA: std::ops::Range<usize> = 368..432;
 
-use crate::verifier::{EatClaims, QuoteVerifier, VerificationError, VerificationResult};
-
-/// MAA verifier configuration.
+/// Verifies TDX and SGX quotes with Azure Attestation.
+///
+/// Refuses everything until both the policy hash and the measurements are set.
 pub struct MaaVerifier {
     endpoint: String,
-    expected_policy_hash: Option<String>,
-    client: Client,
-    jwks_cache: Arc<RwLock<Option<(SystemTime, JwksResponse)>>>,
-}
-
-#[derive(Serialize)]
-struct MaaAttestRequest {
-    quote: String,
-    nonce: String,
-    #[serde(rename = "runtimeData")]
-    runtime_data: MaaRuntimeData,
-}
-
-#[derive(Serialize)]
-struct MaaRuntimeData {
-    data: String,
-    #[serde(rename = "dataType")]
-    data_type: String,
-}
-
-#[derive(Deserialize)]
-struct MaaAttestResponse {
-    token: String,
-}
-
-/// JWKS response from MAA's well-known endpoint.
-#[derive(Deserialize, Clone)]
-struct JwksResponse {
-    keys: Vec<JwkKey>,
-}
-
-#[derive(Deserialize, Clone)]
-struct JwkKey {
-    #[serde(rename = "kid")]
-    key_id: String,
-    #[serde(rename = "x5c", default)]
-    x5c: Vec<String>,
-    /// RSA modulus (base64url).
-    #[serde(rename = "n", default)]
-    n: String,
-    /// RSA exponent (base64url).
-    #[serde(rename = "e", default)]
-    e: String,
+    policy_hash: Option<String>,
+    policy: TokenPolicy,
+    client: reqwest::Client,
+    keys: SigningKeys,
 }
 
 impl MaaVerifier {
-    /// Create a new MAA verifier targeting `endpoint`
-    /// (e.g. `https://sharedeus2.eus2.attest.azure.net`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the underlying `reqwest` client cannot be initialized.
-    pub fn new(endpoint: impl Into<String>) -> Self {
-        Self::try_new(endpoint).expect("invalid Azure MAA verifier configuration")
-    }
-
-    /// Create an MAA verifier after validating the remote endpoint.
+    /// Create a verifier for `endpoint`, e.g. `https://tenant.eus2.attest.azure.net`.
     ///
     /// # Errors
-    ///
-    /// [`VerificationError::Malformed`] unless the endpoint is an `https://`
-    /// `*.attest.azure.net` URL without credentials, query or fragment, or if
-    /// the HTTP client cannot be built.
-    pub fn try_new(endpoint: impl Into<String>) -> Result<Self, VerificationError> {
-        let endpoint = endpoint.into().trim_end_matches('/').to_owned();
-        let parsed = reqwest::Url::parse(&endpoint).map_err(|error| {
-            VerificationError::Malformed(format!("invalid MAA endpoint: {error}"))
-        })?;
-        let host = parsed.host_str().unwrap_or_default();
-        if parsed.scheme() != "https"
-            || !(host == "attest.azure.net" || host.ends_with(".attest.azure.net"))
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err(VerificationError::PolicyViolation(
-                "MAA endpoint must be an HTTPS Azure Attestation endpoint".to_owned(),
-            ));
-        }
-
-        let client = Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| VerificationError::NetworkError(error.to_string()))?;
-
+    /// If the endpoint is not an HTTPS `*.attest.azure.net` base URL.
+    pub fn try_new(endpoint: impl AsRef<str>) -> Result<Self, VerificationError> {
+        let endpoint = token::service_url(endpoint.as_ref(), "attest.azure.net")?;
         Ok(Self {
+            keys: SigningKeys::new(format!("{endpoint}/certs")),
             endpoint,
-            expected_policy_hash: None,
-            client,
-            jwks_cache: Arc::new(RwLock::new(None)),
+            policy_hash: None,
+            policy: TokenPolicy::default(),
+            client: token::client()?,
         })
     }
 
-    /// Pin the Azure policy hash whose signed result is accepted.
+    /// Pin the MAA policy (`x-ms-policy-hash`) whose results are accepted.
     #[must_use]
-    pub fn with_expected_policy_hash(mut self, policy_hash: impl Into<String>) -> Self {
-        self.expected_policy_hash = Some(policy_hash.into());
+    pub fn with_expected_policy_hash(mut self, hash: impl Into<String>) -> Self {
+        self.policy_hash = Some(hash.into());
         self
     }
 
-    /// Fetch the MAA JWKS and verify the JWT's RS256 signature.
-    ///
-    /// Returns the raw claims JSON on success.
-    #[cfg(feature = "maa")]
-    async fn verify_jwt_signature(
-        &self,
-        token: &str,
-        expected_report_data: &[u8; 64],
-        quote_type: openhttpa_proto::QuoteType,
-    ) -> Result<(String, Option<bool>), VerificationError> {
-        // Decode the header to find the `kid`.
-        let header: Header = decode_header(token)
-            .map_err(|e| VerificationError::Malformed(format!("JWT header decode failed: {e}")))?;
-        let kid = header
-            .kid
-            .as_deref()
-            .ok_or_else(|| VerificationError::Malformed("missing kid in JWT header".to_owned()))?;
-        if kid.is_empty() {
-            return Err(VerificationError::Malformed(
-                "empty kid in JWT header".to_owned(),
-            ));
-        }
-
-        // Fetch the JWKS (with caching).
-        let now = SystemTime::now();
-        let cached = {
-            let cache = self.jwks_cache.read().await;
-            if let Some((expiry, ref jwks)) = *cache {
-                if expiry > now {
-                    Some(jwks.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        let jwks = if let Some(jwks) = cached {
-            jwks
-        } else {
-            let jwks_url = format!("{}/certs", self.endpoint);
-            debug!(%jwks_url, "fetching MAA JWKS (cache miss/expired)");
-            let jwks: JwksResponse = self
-                .client
-                .get(&jwks_url)
-                .send()
-                .await
-                .map_err(|e| VerificationError::NetworkError(e.to_string()))?
-                .json()
-                .await
-                .map_err(|e| VerificationError::ServiceError(e.to_string()))?;
-
-            let mut cache = self.jwks_cache.write().await;
-            *cache = Some((now + Duration::from_secs(86400), jwks.clone()));
-            jwks
-        };
-
-        // Find the matching key by `kid`.
-        let jwk = jwks
-            .keys
-            .iter()
-            .find(|k| k.key_id == kid)
-            .ok_or(VerificationError::SignatureInvalid)?;
-
-        // Build a decoding key from the x5c DER cert or n/e modulus.
-        let decoding_key = if let Some(cert_b64) = jwk.x5c.first() {
-            let der = Base64::decode_vec(cert_b64)
-                .map_err(|_| VerificationError::Malformed("x5c base64 decode failed".to_owned()))?;
-            DecodingKey::from_rsa_der(&der)
-        } else if !jwk.n.is_empty() {
-            DecodingKey::from_rsa_components(&jwk.n, &jwk.e)
-                .map_err(|e| VerificationError::Malformed(format!("JWK RSA parse: {e}")))?
-        } else {
-            return Err(VerificationError::Malformed(
-                "no key material in JWK".to_owned(),
-            ));
-        };
-
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&[&self.endpoint]);
-        validation.validate_exp = true;
-
-        let token_data =
-            jsonwebtoken::decode::<serde_json::Value>(token, &decoding_key, &validation)
-                .map_err(|_| VerificationError::SignatureInvalid)?;
-
-        let claims: MaaClaims =
-            serde_json::from_value(token_data.claims.clone()).map_err(|error| {
-                VerificationError::Malformed(format!("invalid MAA claims: {error}"))
-            })?;
-        self.validate_claims(&claims, expected_report_data, &quote_type)?;
-
-        let claims_json = serde_json::to_string(&token_data.claims).unwrap_or_default();
-        let is_debuggable = match quote_type {
-            openhttpa_proto::QuoteType::Tdx => claims.tdx_is_debuggable,
-            openhttpa_proto::QuoteType::Sgx => claims.sgx_is_debuggable,
-            _ => None,
-        };
-        Ok((claims_json, is_debuggable))
+    /// Set the accepted measurements and TCB statuses.
+    #[must_use]
+    pub fn with_policy(mut self, policy: TokenPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
-    fn validate_claims(
+    fn appraise(
         &self,
-        claims: &MaaClaims,
-        expected_report_data: &[u8; 64],
-        quote_type: &openhttpa_proto::QuoteType,
-    ) -> Result<(), VerificationError> {
-        let expected_policy_hash = self.expected_policy_hash.as_deref().ok_or_else(|| {
-            VerificationError::PolicyViolation(
-                "expected Azure MAA policy hash is not configured".to_owned(),
-            )
-        })?;
-        if claims.policy_hash.as_deref() != Some(expected_policy_hash) {
-            return Err(VerificationError::PolicyViolation(
-                "Azure MAA policy hash does not match the pinned policy".to_owned(),
-            ));
+        claims: &Value,
+        quote: &HardwareQuote,
+        report_data: &[u8; 64],
+    ) -> Result<VerificationResult, VerificationError> {
+        let text = |name: &str| claims.get(name).and_then(Value::as_str);
+        let refused = |m: &str| VerificationError::PolicyViolation(m.to_owned());
+        let hash = self.policy_hash.as_deref();
+        if hash.is_none() || text("x-ms-policy-hash") != hash {
+            return Err(refused("MAA policy hash is not the pinned one"));
         }
-
-        let nonce = claims.nonce.as_deref().ok_or_else(|| {
-            VerificationError::PolicyViolation("MAA JWT is missing its signed nonce".to_owned())
-        })?;
-        let expected_b64 = Base64UrlUnpadded::encode_string(expected_report_data);
-        if nonce != expected_b64 {
-            return Err(VerificationError::PolicyViolation(
-                "MAA JWT nonce mismatch".to_owned(),
-            ));
+        // Ties the token to the quote we sent.
+        if text("nonce") != Some(&Base64UrlUnpadded::encode_string(report_data)) {
+            return Err(refused("MAA token is for another request"));
         }
-
-        let debuggable = match quote_type {
-            openhttpa_proto::QuoteType::Tdx => claims.tdx_is_debuggable,
-            openhttpa_proto::QuoteType::Sgx => claims.sgx_is_debuggable,
-            _ => None,
+        let appraisal = match quote.tee {
+            Tee::Tdx => Appraisal {
+                report_data: hex_claim(claims, "tdx_report_data"),
+                measurement: hex_claim(claims, "tdx_mrtd"),
+                debug: flag_claim(claims, "tdx_td_attributes_debug"),
+                tcb_status: text("attester_tcb_status").map(str::to_owned),
+            },
+            // The token has no claims for these two; MAA checked the quote's
+            // signature, so its report data can be read from the quote. MAA
+            // only issues SGX tokens for a TCB that its pinned policy accepts.
+            Tee::Sgx => Appraisal {
+                report_data: quote.quote.get(SGX_REPORT_DATA).map(<[u8]>::to_vec),
+                measurement: hex_claim(claims, "x-ms-sgx-mrenclave"),
+                debug: flag_claim(claims, "x-ms-sgx-is-debuggable"),
+                tcb_status: Some("UpToDate".to_owned()),
+            },
         };
-        if debuggable == Some(true) {
-            return Err(VerificationError::PolicyViolation(
-                "MAA reports a debug-enabled TEE".to_owned(),
-            ));
-        }
-        Ok(())
+        // `MaaRuntimeDataTeeProvider` puts the hash of the session's report data
+        // into the quote, which binds it just as well.
+        let mut hashed = [0u8; 64];
+        hashed[..32].copy_from_slice(&Sha256::digest(report_data));
+        let expected = if appraisal.report_data.as_deref() == Some(&hashed[..]) {
+            &hashed
+        } else {
+            report_data
+        };
+        appraisal.check(quote, expected, &self.policy, "maa")
     }
-}
-
-#[derive(Clone, Deserialize, Default)]
-struct MaaClaims {
-    #[serde(rename = "x-ms-sgx-is-debuggable", default)]
-    sgx_is_debuggable: Option<bool>,
-    #[serde(rename = "x-ms-tdx-is-debuggable", default)]
-    tdx_is_debuggable: Option<bool>,
-    #[serde(rename = "x-ms-policy-hash", default)]
-    policy_hash: Option<String>,
-    #[serde(rename = "nonce", default)]
-    nonce: Option<String>,
 }
 
 impl QuoteVerifier for MaaVerifier {
     fn verify<'a>(
         &'a self,
-        quote: &'a openhttpa_proto::AttestQuote,
+        quote: &'a AttestQuote,
         report_data: &'a [u8; 64],
     ) -> std::pin::Pin<
         Box<
@@ -294,82 +121,27 @@ impl QuoteVerifier for MaaVerifier {
         >,
     > {
         Box::pin(async move {
-            use openhttpa_proto::QuoteType;
-
-            let (path, api_version) = match quote.quote_type {
-                QuoteType::Sgx => ("SgxEnclave", "2022-08-01"),
-                QuoteType::Tdx => ("TdxVm", "2025-06-01"),
-                _ => {
-                    return Err(VerificationError::PolicyViolation(format!(
-                        "MAA verifier does not support quote type: {:?}",
-                        quote.quote_type
-                    )));
-                }
+            let quote = token::hardware_quote(quote)?;
+            let path = match quote.tee {
+                Tee::Tdx => "TdxVm?api-version=2025-06-01",
+                Tee::Sgx => "SgxEnclave?api-version=2022-08-01",
             };
-
-            if quote.qudd.as_ref() != report_data {
-                return Err(VerificationError::PolicyViolation(
-                    "OpenHTTPA QUDD does not match expected report data".to_owned(),
-                ));
-            }
-
-            let quote_b64 = Base64UrlUnpadded::encode_string(quote.raw.as_ref());
-            let rd_b64 = Base64UrlUnpadded::encode_string(report_data);
-
-            let body = MaaAttestRequest {
-                quote: quote_b64,
-                nonce: rd_b64.clone(),
-                runtime_data: MaaRuntimeData {
-                    data: rd_b64,
-                    data_type: "Binary".to_owned(),
-                },
-            };
-            let url = format!("{}/attest/{path}?api-version={api_version}", self.endpoint);
-            debug!(%url, "submitting quote to MAA");
-
-            let resp = self
-                .client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| VerificationError::NetworkError(e.to_string()))?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(VerificationError::ServiceError(format!(
-                    "MAA returned {status}: {body}"
-                )));
-            }
-
-            let maa_resp: MaaAttestResponse = resp
-                .json()
-                .await
-                .map_err(|e| VerificationError::ServiceError(e.to_string()))?;
-
-            // Verify the JWT signature and extract verified claims (C-QS-4/C-TEE-2).
-            #[cfg(feature = "maa")]
-            let (_claims_json, debug_build) = self
-                .verify_jwt_signature(&maa_resp.token, report_data, quote.quote_type.clone())
+            let body = serde_json::json!({
+                "quote": Base64UrlUnpadded::encode_string(&quote.quote),
+                "nonce": Base64UrlUnpadded::encode_string(report_data),
+            });
+            let url = format!("{}/attest/{path}", self.endpoint);
+            let answer = token::post(self.client.post(url).json(&body), "MAA").await?;
+            let claims = self
+                .keys
+                .verify(
+                    &self.client,
+                    &answer,
+                    &[Algorithm::RS256],
+                    &[&self.endpoint],
+                )
                 .await?;
-
-            #[cfg(not(feature = "maa"))]
-            return Err(VerificationError::Malformed(
-                "MAA verification requested but 'maa' feature is disabled".to_owned(),
-            ));
-
-            Ok(VerificationResult {
-                claims: EatClaims {
-                    hwmodel: Some(format!("{:?}", quote.quote_type)),
-                    hwversion: Some("maa-verified".to_owned()),
-                    oemid: Some("Microsoft".to_owned()),
-                    dbgstat: debug_build.map(u8::from),
-                    ..Default::default()
-                },
-                tcb_status: "UpToDate".to_owned(),
-                ..Default::default()
-            })
+            self.appraise(&claims, &quote, report_data)
         })
     }
 }
@@ -378,115 +150,120 @@ impl QuoteVerifier for MaaVerifier {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    #[cfg(feature = "maa")]
-    async fn test_maa_verify_missing_kid() {
-        let endpoint = "https://tenant.attest.azure.net";
-        let verifier = MaaVerifier::new(endpoint).with_expected_policy_hash("pinned-policy");
+    const D: [u8; 64] = [0x5a; 64];
 
-        // JWT header without kid
-        let header_json = r#"{"alg":"RS256"}"#;
-        let claims_json = r#"{"iss":"https://tenant.attest.azure.net"}"#;
-        let token = format!(
-            "{}.{}.signature",
-            Base64::encode_string(header_json.as_bytes()),
-            Base64::encode_string(claims_json.as_bytes())
-        );
+    fn verifier() -> MaaVerifier {
+        MaaVerifier::try_new("https://tenant.attest.azure.net")
+            .unwrap()
+            .with_expected_policy_hash("pinned")
+            .with_policy(TokenPolicy {
+                measurements: vec![vec![1; 48], vec![1; 32]],
+                ..Default::default()
+            })
+    }
 
-        let result = verifier
-            .verify_jwt_signature(&token, &[0u8; 64], openhttpa_proto::QuoteType::Tdx)
-            .await;
-        assert!(
-            matches!(result, Err(VerificationError::Malformed(m)) if m.contains("missing kid"))
-        );
+    fn claims() -> Value {
+        serde_json::json!({
+            "x-ms-policy-hash": "pinned",
+            "nonce": Base64UrlUnpadded::encode_string(&D),
+            "tdx_report_data": hex::encode(D),
+            "tdx_mrtd": "01".repeat(48),
+            "tdx_td_attributes_debug": false,
+            "attester_tcb_status": "UpToDate",
+        })
+    }
+
+    fn quote(tee: Tee) -> HardwareQuote {
+        let mut quote = vec![0; 432];
+        quote[SGX_REPORT_DATA].copy_from_slice(&D);
+        HardwareQuote {
+            quote,
+            hcl_runtime_data: None,
+            tee,
+        }
     }
 
     #[test]
-    fn test_maa_validate_claims_accepts_pinned_policy_nonce_and_non_debug() {
-        let verifier = MaaVerifier::new("https://tenant.attest.azure.net")
-            .with_expected_policy_hash("pinned-policy");
-        let report_data = [0u8; 64];
-        let claims = MaaClaims {
-            sgx_is_debuggable: None,
-            tdx_is_debuggable: Some(false),
-            policy_hash: Some("pinned-policy".to_owned()),
-            nonce: Some(Base64UrlUnpadded::encode_string(&report_data)),
-        };
-        assert!(
-            verifier
-                .validate_claims(&claims, &report_data, &openhttpa_proto::QuoteType::Tdx)
-                .is_ok()
-        );
-
-        let missing_debug = MaaClaims {
-            tdx_is_debuggable: None,
-            ..claims
-        };
-        assert!(
-            verifier
-                .validate_claims(
-                    &missing_debug,
-                    &report_data,
-                    &openhttpa_proto::QuoteType::Tdx
-                )
-                .is_ok()
-        );
+    fn a_debug_td_is_refused_by_its_real_claim_name() {
+        let v = verifier();
+        let q = quote(Tee::Tdx);
+        assert!(v.appraise(&claims(), &q, &D).is_ok());
+        for debug in [serde_json::json!(true), Value::Null] {
+            let mut c = claims();
+            c["tdx_td_attributes_debug"] = debug;
+            assert!(v.appraise(&c, &q, &D).is_err());
+        }
     }
 
     #[test]
-    fn test_maa_validate_claims_rejects_missing_nonce_wrong_policy_and_debug() {
-        let verifier = MaaVerifier::new("https://tenant.attest.azure.net")
-            .with_expected_policy_hash("pinned-policy");
-        let report_data = [0x5au8; 64];
-        let claims = MaaClaims {
-            sgx_is_debuggable: None,
-            tdx_is_debuggable: Some(false),
-            policy_hash: Some("pinned-policy".to_owned()),
-            nonce: Some(Base64UrlUnpadded::encode_string(&report_data)),
+    fn policy_hash_nonce_and_measurement_are_required() {
+        let q = quote(Tee::Tdx);
+        for name in ["x-ms-policy-hash", "nonce", "tdx_mrtd", "tdx_report_data"] {
+            let mut c = claims();
+            c.as_object_mut().unwrap().remove(name);
+            assert!(verifier().appraise(&c, &q, &D).is_err(), "{name}");
+        }
+        let unpinned = MaaVerifier {
+            policy_hash: None,
+            ..verifier()
         };
-        let missing_nonce = MaaClaims {
-            nonce: None,
-            ..claims.clone()
-        };
-        assert!(
-            verifier
-                .validate_claims(
-                    &missing_nonce,
-                    &report_data,
-                    &openhttpa_proto::QuoteType::Tdx
-                )
-                .is_err()
-        );
-
-        let wrong_policy = MaaClaims {
-            policy_hash: Some("other-policy".to_owned()),
-            ..claims.clone()
-        };
-        assert!(
-            verifier
-                .validate_claims(
-                    &wrong_policy,
-                    &report_data,
-                    &openhttpa_proto::QuoteType::Tdx
-                )
-                .is_err()
-        );
-
-        let debug = MaaClaims {
-            tdx_is_debuggable: Some(true),
-            ..claims
-        };
-        assert!(
-            verifier
-                .validate_claims(&debug, &report_data, &openhttpa_proto::QuoteType::Tdx)
-                .is_err()
-        );
+        let mut c = claims();
+        c.as_object_mut().unwrap().remove("x-ms-policy-hash");
+        assert!(unpinned.appraise(&c, &q, &D).is_err());
     }
 
     #[test]
-    fn test_maa_endpoint_is_azure_https_only() {
-        assert!(MaaVerifier::try_new("http://127.0.0.1:8080").is_err());
-        assert!(MaaVerifier::try_new("https://attacker.example").is_err());
-        assert!(MaaVerifier::try_new("https://tenant.attest.azure.net").is_ok());
+    fn sgx_report_data_comes_from_the_quote() {
+        let c = serde_json::json!({
+            "x-ms-policy-hash": "pinned",
+            "nonce": Base64UrlUnpadded::encode_string(&D),
+            "x-ms-sgx-mrenclave": "01".repeat(32),
+            "x-ms-sgx-is-debuggable": false,
+        });
+        let mut q = quote(Tee::Sgx);
+        assert!(verifier().appraise(&c, &q, &D).is_ok());
+        q.quote[400] ^= 1;
+        assert!(verifier().appraise(&c, &q, &D).is_err());
+    }
+
+    /// Quotes from `openhttpa_tee::maa_runtime_data` carry `SHA256(D)`.
+    #[test]
+    fn hashed_report_data_binds_the_session_too() {
+        use openhttpa_tee::maa_runtime_data::MaaRuntimeDataTeeProvider;
+        use openhttpa_tee::mock::MockTeeProvider;
+        use openhttpa_tee::{QuoteRequest, TeeProvider as _};
+        use std::sync::{Arc, Mutex};
+
+        /// Keeps the report data that reaches the hardware.
+        struct Hardware(Mutex<Vec<u8>>);
+        impl openhttpa_tee::TeeProvider for Hardware {
+            fn quote_type(&self) -> openhttpa_proto::QuoteType {
+                openhttpa_proto::QuoteType::Mock
+            }
+            fn generate_quote(
+                &self,
+                request: &QuoteRequest,
+            ) -> Result<AttestQuote, openhttpa_tee::provider::TeeProviderError> {
+                *self.0.lock().unwrap() = request.report_data.to_vec();
+                openhttpa_tee::TeeProvider::generate_quote(&MockTeeProvider::default(), request)
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+        let hardware = Arc::new(Hardware(Mutex::default()));
+        MaaRuntimeDataTeeProvider::new(hardware.clone())
+            .generate_quote(&QuoteRequest { report_data: D })
+            .unwrap();
+
+        let mut c = claims();
+        c["tdx_report_data"] = hex::encode(&*hardware.0.lock().unwrap()).into();
+        let q = quote(Tee::Tdx);
+        assert!(verifier().appraise(&c, &q, &D).is_ok());
+
+        // The hash of another session's data stays refused.
+        let other = [0x11; 64];
+        c["nonce"] = Base64UrlUnpadded::encode_string(&other).into();
+        assert!(verifier().appraise(&c, &q, &other).is_err());
     }
 }

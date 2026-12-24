@@ -152,13 +152,23 @@ impl FederatedVerifier {
     ///
     /// # Errors
     ///
-    /// Returns a [`VerificationError`] if the manifest signature verification fails.
+    /// Returns a [`VerificationError`] if the manifest signature verification fails,
+    /// or if the manifest was issued before the one already loaded.
     pub async fn set_manifest(
         &self,
         manifest: FederationManifest,
     ) -> Result<(), VerificationError> {
         self.verify_manifest_signature(&manifest)?;
         let mut guard = self.manifest.write().await;
+        // A validly signed older manifest may still trust what a newer one
+        // no longer does.
+        if let Some(current) = guard.as_ref()
+            && manifest.issued_at < current.issued_at
+        {
+            return Err(VerificationError::PolicyViolation(
+                "FederationManifest is older than the loaded one".to_owned(),
+            ));
+        }
         *guard = Some(manifest);
         drop(guard);
         Ok(())
@@ -183,12 +193,14 @@ impl FederatedVerifier {
             .map_err(|_| VerificationError::SignatureInvalid)
     }
 
-    /// Internal: verify the signature on the manifest based on the configured trust root.
-    fn verify_manifest_signature(
-        &self,
-        manifest: &FederationManifest,
-    ) -> Result<(), VerificationError> {
-        let canonical_payload = serde_json::to_vec(&(
+    /// The bytes that ML-DSA-65 signatures on `manifest` cover: everything
+    /// except the signatures.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`VerificationError`] if the manifest cannot be serialized.
+    pub fn signing_payload(manifest: &FederationManifest) -> Result<Vec<u8>, VerificationError> {
+        serde_json::to_vec(&(
             manifest.version,
             manifest.issued_at,
             manifest.expires_at,
@@ -198,7 +210,15 @@ impl FederatedVerifier {
             VerificationError::PolicyViolation(format!(
                 "failed to serialize FederationManifest for signature verification: {e}"
             ))
-        })?;
+        })
+    }
+
+    /// Internal: verify the signature on the manifest based on the configured trust root.
+    fn verify_manifest_signature(
+        &self,
+        manifest: &FederationManifest,
+    ) -> Result<(), VerificationError> {
+        let canonical_payload = Self::signing_payload(manifest)?;
 
         match &self.trust_root {
             ManifestTrustRoot::InsecureSkipSignatureCheck => {
@@ -246,6 +266,11 @@ impl FederatedVerifier {
                     signatures,
                 } = &manifest.signature
                 {
+                    if *threshold == 0 {
+                        return Err(VerificationError::PolicyViolation(
+                            "a quorum of zero validators trusts any manifest".into(),
+                        ));
+                    }
                     if *manifest_threshold < *threshold {
                         return Err(VerificationError::PolicyViolation(format!(
                             "Manifest threshold {manifest_threshold} is lower than required {threshold}"
@@ -361,7 +386,8 @@ impl FederatedVerifier {
                     .unwrap_or("");
 
                 let svn = result.claims.security_version;
-                let is_debug = result.claims.dbgstat.unwrap_or(0) != 0;
+                // A verifier that cannot tell is no proof of a production TEE.
+                let is_debug = result.claims.dbgstat != Some(0);
 
                 if !manifest.allows(class, measurement_hex, svn, is_debug) {
                     return Err(VerificationError::PolicyViolation(format!(
@@ -612,5 +638,46 @@ mod tests {
         let fed = FederatedVerifier::new();
         let result = fed.verify_bundle(&[], &[0u8; 64]).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_older_manifest_never_replaces_a_newer_one() {
+        let fed = FederatedVerifier::new();
+        let issued = |at| FederationManifest {
+            issued_at: at,
+            ..wildcard_manifest(TeeClass::Mock, true)
+        };
+        fed.set_manifest(issued(2)).await.unwrap();
+        assert!(fed.set_manifest(issued(1)).await.is_err());
+        fed.set_manifest(issued(3)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_quorum_of_zero_trusts_nothing() {
+        let fed = FederatedVerifier::new().with_trust_root(ManifestTrustRoot::Quorum {
+            threshold: 0,
+            validators: vec![],
+        });
+        let manifest = FederationManifest {
+            signature: ManifestSignature::Quorum {
+                threshold: 0,
+                signatures: vec![],
+            },
+            ..wildcard_manifest(TeeClass::Mock, true)
+        };
+        assert!(fed.set_manifest(manifest).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_debug_status_counts_as_debug() {
+        let fed = FederatedVerifier::new();
+        fed.set_manifest(wildcard_manifest(TeeClass::IntelTdx, false))
+            .await
+            .unwrap();
+        let mut result = VerificationResult::default();
+        result.claims.tee_class = Some(TeeClass::IntelTdx);
+        assert!(fed.check_manifest(&result).await.is_err());
+        result.claims.dbgstat = Some(0);
+        assert!(fed.check_manifest(&result).await.is_ok());
     }
 }

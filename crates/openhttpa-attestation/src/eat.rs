@@ -10,7 +10,7 @@ use openhttpa_proto::EatClaims;
 /// Supported signature algorithms for COSE Sign1 EAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EatSignAlgorithm {
-    /// ML-DSA-65 post-quantum signature (COSE algorithm -46)
+    /// ML-DSA-65 post-quantum signature (COSE algorithm -49)
     MlDsa65,
 }
 
@@ -18,15 +18,16 @@ impl EatSignAlgorithm {
     const fn to_cose_algorithm(self) -> coset::Algorithm {
         match self {
             Self::MlDsa65 => {
-                coset::RegisteredLabelWithPrivate::Assigned(coset::iana::Algorithm::HSS_LMS)
+                coset::RegisteredLabelWithPrivate::Assigned(coset::iana::Algorithm::ML_DSA_65)
             }
         }
     }
 
     fn from_cose_algorithm(alg: &coset::Algorithm) -> Result<Self, VerificationError> {
         match alg {
-            coset::RegisteredLabelWithPrivate::Assigned(coset::iana::Algorithm::HSS_LMS)
-            | coset::RegisteredLabelWithPrivate::PrivateUse(-46) => Ok(Self::MlDsa65),
+            coset::RegisteredLabelWithPrivate::Assigned(coset::iana::Algorithm::ML_DSA_65) => {
+                Ok(Self::MlDsa65)
+            }
             other => Err(VerificationError::Malformed(format!(
                 "unsupported COSE algorithm: {other:?}"
             ))),

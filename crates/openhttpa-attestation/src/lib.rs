@@ -54,6 +54,8 @@ pub mod snp_verifier;
 pub mod tdx_dcap_verifier;
 #[cfg(test)]
 mod tests;
+#[cfg(any(feature = "ita", feature = "maa"))]
+pub mod token;
 pub mod verifier;
 
 pub use eat::{EatSignAlgorithm, create_signed_eat, verify_signed_eat};
@@ -61,6 +63,8 @@ pub use eat::{EatSignAlgorithm, create_signed_eat, verify_signed_eat};
 pub use federation::FederatedVerifier;
 #[cfg(feature = "ita")]
 pub use ita_verifier::ItaVerifier;
+#[cfg(feature = "maa")]
+pub use maa_verifier::MaaVerifier;
 pub use mock_verifier::MockVerifier;
 #[cfg(any(feature = "ita", feature = "nvidia_nras"))]
 pub use nvidia_remote_verifier::NvidiaRemoteVerifier;

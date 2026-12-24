@@ -161,7 +161,7 @@ let verifier: Arc<dyn QuoteVerifier> = Arc::new(MockVerifier::default());
 pub use ita_verifier::ItaVerifier;
 ```
 
-Sends quotes to the Intel Trust Authority API for cloud-agnostic verification.
+Sends quotes to the Intel Trust Authority API. `ItaVerifier::try_new(api_key, endpoint, TokenPolicy)` takes an `https://api[.region].trustauthority.intel.com` endpoint. It checks the token's signature, issuer, session binding, debug flag, measurement and TCB status. `TokenPolicy::measurements` is empty by default, which accepts nothing.
 
 ### `MaaVerifier` (feature: `maa`)
 
@@ -170,7 +170,7 @@ Sends quotes to the Intel Trust Authority API for cloud-agnostic verification.
 pub use maa_verifier::MaaVerifier;
 ```
 
-Submits quotes to the Microsoft Azure Attestation REST endpoint. The verifier must be hardened against SSRF, DoS, and slow-loris attacks.
+Submits quotes to a Microsoft Azure Attestation provider and makes the same checks. Create it with `MaaVerifier::try_new(endpoint)?.with_policy(TokenPolicy)`. `with_expected_policy_hash` also pins the provider's own policy.
 
 ### `NvidiaRemoteVerifier` (feature: `nvidia_nras`)
 

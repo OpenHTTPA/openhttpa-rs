@@ -9,6 +9,7 @@
 use std::env;
 use std::sync::Arc;
 // use openhttpa_server::handlers::AtHsHandlerState;
+use openhttpa_attestation::token::TokenPolicy;
 use openhttpa_attestation::{ItaVerifier, NvidiaRemoteVerifier};
 use openhttpa_core::handshake::AtHsExecutor;
 use openhttpa_proto::{CipherSuite, ProtocolVersion};
@@ -19,8 +20,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ita_api_key = env::var("OPENHTTPA_ITA_API_KEY")
         .unwrap_or_else(|_| "dummy-ita-key-for-ci-verification".to_owned());
     let ita_endpoint = env::var("OPENHTTPA_ITA_ENDPOINT")
-        .unwrap_or_else(|_| "https://portal.trustauthority.intel.com".to_owned());
-    let ita_verifier = Arc::new(ItaVerifier::new(ita_api_key, ita_endpoint.clone()));
+        .unwrap_or_else(|_| "https://api.trustauthority.intel.com".to_owned());
+    let ita_verifier = {
+        // MRTD of the TDX image you deploy, in hex. Nothing is accepted without it.
+        let mrtd = env::var("OPENHTTPA_EXPECTED_MRTD").unwrap_or_default();
+        let policy = TokenPolicy {
+            measurements: vec![hex::decode(mrtd)?],
+            ..Default::default()
+        };
+        Arc::new(ItaVerifier::try_new(ita_api_key, &ita_endpoint, policy)?)
+    };
 
     // 2. NVIDIA Remote Attestation Service (NRAS) verifier. The endpoint is fixed.
     let nras_verifier = Arc::new(NvidiaRemoteVerifier::new());

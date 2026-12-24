@@ -42,11 +42,19 @@ You have two choices for verifying Azure host quotes:
 Ensure your application is configured to use the `ItaVerifier`:
 
 ```rust
-let ita_verifier = Arc::new(ItaVerifier::new(
+let policy = TokenPolicy {
+    measurements: vec![hex::decode(env::var("OPENHTTPA_EXPECTED_MRTD")?)?],
+    ..TokenPolicy::default()
+};
+let ita_verifier = Arc::new(ItaVerifier::try_new(
     env::var("OPENHTTPA_ITA_API_KEY")?,
-    env::var("OPENHTTPA_ITA_ENDPOINT").unwrap_or_else(|_| "https://portal.trustauthority.intel.com".to_owned())
-));
+    "https://api.trustauthority.intel.com", // or https://api.eu.trustauthority.intel.com
+    policy,
+)?);
 ```
+
+The policy lists the measurements you trust. A token that only says "this is genuine hardware" is not
+enough, because anyone can rent such hardware.
 
 ---
 
@@ -194,7 +202,7 @@ make build-caddy
 
 ### 2. Nginx Integration (Advanced)
 
-The Nginx module is implemented in Rust via `ngx-rust` and provides high-performance FFI-based interception.
+The Nginx module is implemented in Rust via `ngx-rust`. `openhttpa;` in a `location` answers the attestation handshake there. It does not decrypt trusted requests: pass those to a backend that uses `openhttpa-server`, or use the Caddy module.
 
 #### Deployment
 
