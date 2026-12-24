@@ -22,7 +22,11 @@
  *   S -> C : sr, Y, ct,
  *            quote = ECDSA_hw(meas_server, H(srv_prefix, T))     (TEE quote)
  *            sig   = ML-DSA-65(sk_id, ctx = hs-server-transcript, T)
- *   TrR    : AEAD under KDF(IKM, label, T), AHL (method/path/query) in AAD
+ *   TrR    : request n = AEAD under KDF(IKM, label, T), plus the ticket
+ *            (n, MAC(n, AHL)) with AHL = method/path/query
+ *   resp   : (server counter, AEAD) with n in the AAD               (ADR-008)
+ *   stream : frames chained by hash, end marked by `last` in the AAD (ADR-008)
+ *   ws     : keys = KDFws(IKM, label, T, n) of the upgrade request n (ADR-008)
  *   ticket : seal(k_tek, rms) returned inside TrR, rms = KDF(IKM, "res", T)
  *   0-RTT  : salt fresh; keys = KDF0(rms, salt); ticket + salt in clear
  *
@@ -37,9 +41,10 @@
  *     session and never revealed. The ticket key k_tek is NOT revealed: 0-RTT
  *     data has no forward secrecy w.r.t. k_tek (by design, as in TLS 1.3).
  *
- * Out of scope here: at-most-once acceptance of a 0-RTT ticket (replay is
- * possible at the protocol level; the server's replay guard enforces
- * single-use, verified by the Rust tests listed in replay_guard.pv), and the
+ * Out of scope here: at-most-once acceptance of a 0-RTT ticket or of a request
+ * number (replay is possible at the protocol level; the server's replay guard
+ * enforces single-use, verified by the Rust tests listed in replay_guard.pv),
+ * the order of WebSocket frames (each side counts them), and the
  * client-quote freshness window (a property of the verifier's clock).
  *)
 
@@ -70,15 +75,20 @@ fun combine(G, key): bitstring.
 fun kdf(bitstring, bitstring, bitstring): key.      (* IKM, label, transcript *)
 fun kdf0(key, nonce, bitstring): key.               (* rms, salt, label     *)
 fun mac(key, bitstring): bitstring.
+fun kdfws(bitstring, bitstring, bitstring, nonce): key.  (* IKM, label, T, n *)
 
 const l_c2s: bitstring [data].
 const l_s2c: bitstring [data].
 const l_res: bitstring [data].
+const l_mac: bitstring [data].
 const suite: bitstring [data].
 (* AEAD nonces are iv XOR counter, computed by each side (never sent):
    modelled as the per-direction counters ctr1, ctr2, ... *)
 const ctr1: nonce [data].
 const ctr2: nonce [data].
+const ctr3: nonce [data].
+const ctr4: nonce [data].
+const nohash: bitstring [data].
 const version: bitstring [data].
 
 (* ---- AEAD ---- *)
@@ -106,36 +116,55 @@ reduc forall k: key, rms: key; open_ticket(k, seal_ticket(k, rms)) = rms.
 free req_secret: bitstring [private].
 free resp_secret: bitstring [private].
 free rtt0_secret: bitstring [private].
+free stream_secret: bitstring [private].
+free ws_secret: bitstring [private].
 const uri: bitstring [data].
 
 event client_started(nonce).
 event server_accepts_client(nonce).
 event server_sent(bitstring).
 event client_accepts(bitstring).
-event client_sent(bitstring, bitstring).
-event server_recv(bitstring, bitstring).
-event server_resp(bitstring, bitstring).
-event client_recv(bitstring, bitstring).
+event client_sent(bitstring, nonce, bitstring, bitstring).   (* T, n, AHL, m *)
+event server_recv(bitstring, nonce, bitstring, bitstring).
+event server_resp(bitstring, nonce, bitstring).              (* T, n, m *)
+event client_recv(bitstring, nonce, bitstring).
+event server_stream(bitstring, nonce, bitstring, bitstring). (* T, n, all frames *)
+event client_stream(bitstring, nonce, bitstring, bitstring).
+event server_ws(bitstring, nonce, bitstring).
+event client_ws(bitstring, nonce, bitstring).
 event client_sends_rtt0(nonce, key).
 event server_accepts_rtt0(nonce, key).
 event sanity_client_accepts.
 event sanity_server_recv.
 event sanity_client_recv.
 event sanity_server_rtt0.
+event sanity_client_stream.
+event sanity_client_ws.
 
 (* Secrecy, also after the phase-1 quantum / long-term-key compromise. *)
 query attacker(req_secret) phase 1.
 query attacker(resp_secret) phase 1.
 query attacker(rtt0_secret) phase 1.
+query attacker(stream_secret) phase 1.
+query attacker(ws_secret) phase 1.
 
 (* Server authentication to the client (injective agreement on T). *)
 query T: bitstring; inj-event(client_accepts(T)) ==> inj-event(server_sent(T)).
 
-(* TrR request and response origin/integrity, bound to the session. *)
-query T: bitstring, m: bitstring;
-  event(server_recv(T, m)) ==> event(client_sent(T, m)).
-query T: bitstring, m: bitstring;
-  event(client_recv(T, m)) ==> event(server_resp(T, m)).
+(* A request is accepted only with the number, method, path and query it was
+   sent with; a response only as the answer to the request it was made for. *)
+query T: bitstring, n: nonce, a: bitstring, m: bitstring;
+  event(server_recv(T, n, a, m)) ==> event(client_sent(T, n, a, m)).
+query T: bitstring, n: nonce, m: bitstring;
+  event(client_recv(T, n, m)) ==> event(server_resp(T, n, m)).
+
+(* A client that sees a stream end has all of it, from that request. *)
+query T: bitstring, n: nonce, m1: bitstring, m2: bitstring;
+  event(client_stream(T, n, m1, m2)) ==> event(server_stream(T, n, m1, m2)).
+
+(* WebSocket frames come from the connection that request n opened. *)
+query T: bitstring, n: nonce, m: bitstring;
+  event(client_ws(T, n, m)) ==> event(server_ws(T, n, m)).
 
 (* Mutual attestation: a client quote is only accepted for a genuine client. *)
 query cr: nonce; event(server_accepts_client(cr)) ==> event(client_started(cr)).
@@ -149,6 +178,8 @@ query event(sanity_client_accepts).
 query event(sanity_server_recv).
 query event(sanity_client_recv).
 query event(sanity_server_rtt0).
+query event(sanity_client_stream).
+query event(sanity_client_ws).
 
 let client(sk_hw: skey, pk_hw: pkey, pk_id: pkey) =
     new cr: nonce; new ch: nonce; new x: exponent; new dk: kemsk;
@@ -164,22 +195,42 @@ let client(sk_hw: skey, pk_hw: pkey, pk_id: pkey) =
     let ikm = combine(exp(Y, x), decaps(dk, ct)) in
     event client_accepts(T);
     event sanity_client_accepts;
-    event client_sent(T, req_secret);
-    out(c, aead(kdf(ikm, l_c2s, T), ctr1, req_secret, (uri, T)));
-    in(c, r: bitstring);
-    let resp = aead_open(kdf(ikm, l_s2c, T), ctr1, r, (uri, T)) in
-    event client_recv(T, resp);
+    let kc = kdf(ikm, l_c2s, T) in
+    let ks = kdf(ikm, l_s2c, T) in
+    let km = kdf(ikm, l_mac, T) in
+    (* Two requests. Response counters come from the network. *)
+    event client_sent(T, ctr1, uri, req_secret);
+    out(c, (uri, mac(km, (ctr1, uri)), aead(kc, ctr1, req_secret, T)));
+    in(c, (s1: nonce, r1: bitstring));
+    let resp = aead_open(ks, s1, r1, (T, ctr1)) in
+    event client_recv(T, ctr1, resp);
+    event client_sent(T, ctr2, uri, req_secret);
+    out(c, (uri, mac(km, (ctr2, uri)), aead(kc, ctr2, req_secret, T)));
+    in(c, (s2: nonce, r2: bitstring));
+    let ticket = aead_open(ks, s2, r2, (T, ctr2)) in
+    event client_recv(T, ctr2, ticket);
     event sanity_client_recv;
-    (* Ticket delivered inside the session; then a 0-RTT flight. *)
-    in(c, tr: bitstring);
-    let ticket = aead_open(kdf(ikm, l_s2c, T), ctr2, tr, (uri, T)) in
+    ((* A streamed response to request 3. *)
+     event client_sent(T, ctr3, uri, req_secret);
+     out(c, (uri, mac(km, (ctr3, uri)), aead(kc, ctr3, req_secret, T)));
+     in(c, (s3: nonce, f1: bitstring, s4: nonce, f2: bitstring));
+     let m1 = aead_open(ks, s3, f1, (T, ctr3, nohash, false)) in
+     let m2 = aead_open(ks, s4, f2, (T, ctr3, H(f1), true)) in
+     event client_stream(T, ctr3, m1, m2);
+     event sanity_client_stream) |
+    ((* A WebSocket opened by request 4. *)
+     out(c, (ctr4, mac(km, (ctr4, uri))));
+     in(c, w: bitstring);
+     let wm = aead_open(kdfws(ikm, l_s2c, T, ctr4), ctr1, w, T) in
+     event client_ws(T, ctr4, wm);
+     event sanity_client_ws) |
+    ((* The second response carried a ticket; use it for a 0-RTT flight. *)
     let rms = kdf(ikm, l_res, T) in
     new salt: nonce;
     let k0 = kdf0(rms, salt, l_c2s) in
     event client_sends_rtt0(salt, k0);
-    out(c, (ticket, salt, aead(k0, ctr1, rtt0_secret, (uri, ticket))));
-    phase 1;
-    out(c, x).
+    out(c, (ticket, salt, aead(k0, ctr1, rtt0_secret, (uri, ticket))))) |
+    (phase 1; out(c, x)).
 
 let server(sk_hw: skey, pk_hw: pkey, sk_id: skey, k_tek: key) =
     in(c, (cr: nonce, ch: nonce, X: G, ek: kempk, cquote: bitstring));
@@ -194,16 +245,36 @@ let server(sk_hw: skey, pk_hw: pkey, sk_id: skey, k_tek: key) =
     out(c, (sr, Y, ct,
             sign(sk_hw, (meas_server, H((srv_prefix, T)))),
             sign(sk_id, (ctx_hs_server, T))));
-    in(c, q: bitstring);
-    let m = aead_open(kdf(ikm, l_c2s, T), ctr1, q, (uri, T)) in
-    event server_recv(T, m);
-    event sanity_server_recv;
-    event server_resp(T, resp_secret);
-    out(c, aead(kdf(ikm, l_s2c, T), ctr1, resp_secret, (uri, T)));
-    let ticket = seal_ticket(k_tek, kdf(ikm, l_res, T)) in
-    out(c, aead(kdf(ikm, l_s2c, T), ctr2, ticket, (uri, T)));
-    phase 1;
-    out(c, y).
+    let kc = kdf(ikm, l_c2s, T) in
+    let ks = kdf(ikm, l_s2c, T) in
+    let km = kdf(ikm, l_mac, T) in
+    ((in(c, (ahl: bitstring, tag: bitstring, q: bitstring));
+      if tag = mac(km, (ctr1, ahl)) then
+      let m = aead_open(kc, ctr1, q, T) in
+      event server_recv(T, ctr1, ahl, m);
+      event sanity_server_recv;
+      event server_resp(T, ctr1, resp_secret);
+      out(c, (ctr1, aead(ks, ctr1, resp_secret, (T, ctr1))))) |
+     (in(c, (ahl: bitstring, tag: bitstring, q: bitstring));
+      if tag = mac(km, (ctr2, ahl)) then
+      let m = aead_open(kc, ctr2, q, T) in
+      event server_recv(T, ctr2, ahl, m);
+      let ticket = seal_ticket(k_tek, kdf(ikm, l_res, T)) in
+      event server_resp(T, ctr2, ticket);
+      out(c, (ctr2, aead(ks, ctr2, ticket, (T, ctr2))))) |
+     (in(c, (ahl: bitstring, tag: bitstring, q: bitstring));
+      if tag = mac(km, (ctr3, ahl)) then
+      let m = aead_open(kc, ctr3, q, T) in
+      event server_recv(T, ctr3, ahl, m);
+      event server_stream(T, ctr3, stream_secret, resp_secret);
+      let f1 = aead(ks, ctr3, stream_secret, (T, ctr3, nohash, false)) in
+      out(c, (ctr3, f1));
+      out(c, (ctr4, aead(ks, ctr4, resp_secret, (T, ctr3, H(f1), true))))) |
+     (in(c, tag: bitstring);
+      if tag = mac(km, (ctr4, uri)) then
+      event server_ws(T, ctr4, ws_secret);
+      out(c, aead(kdfws(ikm, l_s2c, T, ctr4), ctr1, ws_secret, T))) |
+     (phase 1; out(c, y))).
 
 let server_rtt0(k_tek: key) =
     in(c, (ticket: bitstring, salt: nonce, q: bitstring));

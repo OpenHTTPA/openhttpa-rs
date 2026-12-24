@@ -55,6 +55,8 @@ pub use builder::SessionBuilder;
 pub mod sealed;
 pub use sealed::SealedSessionKeys;
 pub mod ticket;
+pub mod trusted;
+pub use trusted::{Side, StreamOpener, StreamSealer};
 
 /// Session errors.
 // MED-06: non_exhaustive prevents breaking changes when new variants are added.
@@ -71,6 +73,12 @@ pub enum SessionError {
     Replay,
     #[error("cryptographic counter overflow")]
     Overflow,
+    #[error("invalid Attest-Ticket: {0}")]
+    Ticket(String),
+    #[error("message is not authentic")]
+    Aead,
+    #[error("{0}")]
+    Frame(#[from] openhttpa_headers::record::FrameError),
 }
 
 /// Selects the replay-protection mechanism for a session.
@@ -466,8 +474,10 @@ impl AttestSession {
         Ok(result)
     }
 
-    /// Like [`Self::with_keys_for_trr`], using the session's next client counter as the replay
-    /// nonce so consecutive requests on one session always pass the local replay check.
+    /// Take the client's next counter and give `f` the keys to seal under it.
+    ///
+    /// Counters are never handed out twice, also when `f` fails or when several
+    /// requests are sealed at the same time.
     ///
     /// # Panics
     ///
@@ -475,13 +485,24 @@ impl AttestSession {
     ///
     /// # Errors
     ///
-    /// Same as [`Self::with_keys_for_trr`].
+    /// Returns [`Err`] if the session has expired, the phase does not allow
+    /// trusted requests, or the counter overflows.
     pub fn with_keys_for_next_trr<F, T, E>(&self, f: F) -> Result<Result<T, E>, SessionError>
     where
         F: FnOnce(&SessionKeys, u64) -> Result<T, E>,
     {
-        let next = self.inner.lock().expect("lock poisoned").client_counter;
-        self.with_keys_for_trr(next, f)
+        let mut g = self.inner.lock().expect("lock poisoned");
+        if Instant::now() >= g.expires_at {
+            return Err(SessionError::Expired);
+        }
+        if !g.phase.allows_trusted_request() {
+            return Err(SessionError::NotAttested);
+        }
+        let counter = g.client_counter;
+        g.client_counter = counter.checked_add(1).ok_or(SessionError::Overflow)?;
+        let result = f(g.keys.unseal(), counter);
+        drop(g);
+        Ok(result)
     }
 
     /// # Errors

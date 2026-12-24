@@ -41,6 +41,7 @@ use ml_kem::{
     Ciphertext, MlKem768,
     kem::{Kem, KeyExport},
 };
+use openhttpa_headers::record;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use wasm_bindgen::prelude::*;
@@ -66,17 +67,28 @@ struct ClientState {
 struct SessionState {
     base_id: String,
     keys: crypto::SessionKeys,
-    /// Per-WebSocket connection subkeys derived via HKDF-SHA384(`ws_salt`, `master_secret`).
-    ws_keys: Option<crypto::WsSubkeys>,
+    /// The current WebSocket connection.
+    ws: Option<WsState>,
     /// Monotonic counter for TLS 1.3-style nonce construction.
     /// In Wasm thread_local, Cell is safe.
     counter: Cell<u64>,
-    /// Server read counter
-    server_counter: Cell<u64>,
-    /// WebSocket client counter
-    ws_client_counter: Cell<u64>,
-    /// WebSocket server counter
-    ws_server_counter: Cell<u64>,
+}
+
+impl SessionState {
+    fn next_counter(&self) -> Result<u64, JsValue> {
+        let counter = self.counter.get();
+        let next = counter.checked_add(1);
+        self.counter
+            .set(next.ok_or_else(|| js_err("nonce counter overflow"))?);
+        Ok(counter)
+    }
+}
+
+/// Keys and frame counters of one WebSocket connection.
+struct WsState {
+    keys: crypto::WsSubkeys,
+    sent: Cell<u64>,
+    received: Cell<u64>,
 }
 
 thread_local! {
@@ -123,306 +135,175 @@ struct SessionProof {
     expires_in: u64,
 }
 
-// ─── Wasm entry points ───────────────────────────────────────────────────────
-
-#[wasm_bindgen]
-pub fn openhttpa_unseal(base_id: &str, ciphertext_hex: &str) -> Result<String, JsValue> {
-    SESSION.with(|s_ref| {
-        let s_opt = s_ref.borrow();
-        let s = s_opt
-            .as_ref()
-            .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
-
-        if s.base_id != base_id {
-            return Err(JsValue::from_str("base_id mismatch"));
-        }
-
-        // Hardened AAD: "openhttpa:" + base_id
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.as_bytes());
-
-        // Implicit nonce from server_counter
-        let count = s.server_counter.get();
-        if count == u64::MAX {
-            return Err(JsValue::from_str("server nonce counter overflow"));
-        }
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(&s.keys.server_write_iv);
-        let count_bytes = count.to_be_bytes();
-        for (i, b) in count_bytes.iter().enumerate() {
-            nonce_bytes[4 + i] ^= b;
-        }
-
-        let ciphertext =
-            hex::decode(ciphertext_hex).map_err(|_| JsValue::from_str("invalid ciphertext hex"))?;
-
-        let nonce = GcmNonce::from_slice(&nonce_bytes);
-        let cipher = Aes256Gcm::new_from_slice(&s.keys.server_write_key)
-            .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
-
-        let plaintext = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|e| JsValue::from_str(&format!("decryption failed: {e}")))?;
-
-        s.server_counter.set(count + 1);
-
-        String::from_utf8(plaintext).map_err(|e| JsValue::from_str(&format!("invalid utf8: {e}")))
-    })
+fn js_err(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
 }
 
-/// Initialize a fresh per-WebSocket subkey set using a random 16-byte CSPRNG salt.
-///
-/// Resets WebSocket frame counters and returns the 32-char hex salt to send as
-/// `ws-salt` (query parameter) or `Attest-WS-Salt` (header) during upgrade.
-#[wasm_bindgen]
-pub fn openhttpa_ws_init(base_id: &str) -> Result<String, JsValue> {
-    SESSION.with(|s_ref| {
-        let mut s_opt = s_ref.borrow_mut();
-        let s = s_opt
+/// Run `f` on the active session, which must be `base_id`.
+fn with_session<R>(
+    base_id: &str,
+    f: impl FnOnce(&mut SessionState) -> Result<R, JsValue>,
+) -> Result<R, JsValue> {
+    SESSION.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = s
             .as_mut()
             .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
-
         if s.base_id != base_id {
             return Err(JsValue::from_str("base_id mismatch"));
         }
-
-        let mut ws_salt = [0u8; 16];
-        getrandom::fill(&mut ws_salt)
-            .map_err(|e| JsValue::from_str(&format!("CSPRNG failed: {e}")))?;
-
-        s.ws_keys = Some(crypto::derive_ws_subkeys(&s.keys.master_secret, &ws_salt));
-        s.ws_client_counter.set(1);
-        s.ws_server_counter.set(0);
-        Ok(hex::encode(ws_salt))
+        f(s)
     })
 }
 
+/// `write_iv XOR counter`, as in TLS 1.3 section 5.3.
+fn record_nonce(iv: &[u8], counter: u64) -> [u8; 12] {
+    let mut nonce = [0; 12];
+    nonce.copy_from_slice(iv);
+    for (n, c) in nonce[4..].iter_mut().zip(counter.to_be_bytes()) {
+        *n ^= c;
+    }
+    nonce
+}
+
+fn open_record(
+    s: &SessionState,
+    counter: u64,
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    Aes256Gcm::new_from_slice(&s.keys.server_write_key)
+        .map_err(js_err)?
+        .decrypt(
+            GcmNonce::from_slice(&record_nonce(&s.keys.server_write_iv, counter)),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|e| JsValue::from_str(&format!("decryption failed: {e}")))
+}
+
+/// Decrypt the server's response to one request.
+///
+/// `request` is the `counter` that [`openhttpa_seal`] returned for the request.
+/// `nonce` and `ciphertext` are the fields of the response body. A response to
+/// any other request fails to decrypt.
+#[wasm_bindgen]
+pub fn openhttpa_unseal(
+    base_id: &str,
+    request: u64,
+    nonce: u64,
+    ciphertext_hex: &str,
+) -> Result<String, JsValue> {
+    with_session(base_id, |s| {
+        let ciphertext = hex::decode(ciphertext_hex).map_err(js_err)?;
+        let aad = record::response_aad(base_id, request);
+        String::from_utf8(open_record(s, nonce, &aad, &ciphertext)?).map_err(js_err)
+    })
+}
+
+/// Prepare an attested WebSocket to `path` on `host`, and return the
+/// subprotocols to open it with:
+///
+/// `new WebSocket(url, openhttpa_ws_open(baseId, '/ws', undefined, location.host))`
+///
+/// The connection gets its own keys. Call this again for every connection;
+/// frames of an earlier one can't be opened afterwards.
+#[wasm_bindgen]
+pub fn openhttpa_ws_open(
+    base_id: &str,
+    path: &str,
+    query: Option<String>,
+    host: &str,
+) -> Result<Vec<String>, JsValue> {
+    let request = with_session(base_id, |s| {
+        let request = s.next_counter()?;
+        s.ws = Some(WsState {
+            keys: crypto::derive_ws_subkeys(&s.keys.master_secret, request),
+            sent: Cell::new(0),
+            received: Cell::new(0),
+        });
+        Ok(request)
+    })?;
+    let headers = serde_json::json!({ "attest-base-id": base_id, "host": host }).to_string();
+    let ticket = openhttpa_compute_ticket(base_id, request, "GET", path, query, &headers)?;
+    let ticket = ticket
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_");
+    Ok(vec![
+        "openhttpa".to_owned(),
+        format!("openhttpa.ticket.{base_id}.{ticket}"),
+    ])
+}
+
+/// Seal a text message for the WebSocket.
 #[wasm_bindgen]
 pub fn openhttpa_seal_ws(base_id: &str, plaintext: &str) -> Result<Vec<u8>, JsValue> {
-    SESSION.with(|s_ref| {
-        let mut s_opt = s_ref.borrow_mut();
-        let s = s_opt
-            .as_mut()
-            .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
-
-        if s.base_id != base_id {
-            return Err(JsValue::from_str("base_id mismatch"));
-        }
-
-        // Normalized AAD: "openhttpa:" + base_id_string (same as HTTP path)
-        // WB2/CB2 fix: must match the server-side AAD construction.
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.as_bytes());
-
-        // 1. Get current counter and increment.
-        let count = s.ws_client_counter.get();
-        if count == u64::MAX {
-            return Err(JsValue::from_str("WS nonce counter overflow"));
-        }
-        s.ws_client_counter.set(count + 1);
-
-        // 2. Build nonce: IV XOR counter (using per-WS subkey if initialized).
-        let (ws_cwk, ws_cwiv) = s
-            .ws_keys
-            .as_ref()
-            .map_or((&s.keys.client_write_key, &s.keys.client_write_iv), |wk| {
-                (&wk.client_write_key, &wk.client_write_iv)
-            });
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(ws_cwiv);
-        let count_bytes = count.to_be_bytes();
-        for (i, b) in count_bytes.iter().enumerate() {
-            nonce_bytes[4 + i] ^= b;
-        }
-        let nonce = GcmNonce::from_slice(&nonce_bytes);
-
-        // 3. Encrypt: [MSG_TEXT (0x00)] || [plaintext]
-        let mut data = Vec::with_capacity(1 + plaintext.len());
-        data.push(0x00); // MSG_TEXT
-        data.extend_from_slice(plaintext.as_bytes());
-
-        let cipher = Aes256Gcm::new_from_slice(ws_cwk)
-            .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
-
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: &data,
-                    aad: &aad,
-                },
-            )
-            .map_err(|e| JsValue::from_str(&format!("encryption failed: {e}")))?;
-
-        // 4. Frame: [12-byte nonce] || [ciphertext]
-        let mut frame = Vec::with_capacity(12 + ciphertext.len());
-        frame.extend_from_slice(&nonce_bytes);
-        frame.extend_from_slice(&ciphertext);
-        Ok(frame)
-    })
+    seal_ws(base_id, WS_TEXT, plaintext.as_bytes())
 }
+
+/// Seal a binary message for the WebSocket.
 #[wasm_bindgen]
 pub fn openhttpa_seal_ws_binary(base_id: &str, plaintext: &[u8]) -> Result<Vec<u8>, JsValue> {
-    SESSION.with(|s_ref| {
-        let mut s_opt = s_ref.borrow_mut();
-        let s = s_opt
-            .as_mut()
-            .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
+    seal_ws(base_id, WS_BINARY, plaintext)
+}
 
-        if s.base_id != base_id {
-            return Err(JsValue::from_str("base_id mismatch"));
-        }
+const WS_TEXT: u8 = 0;
+const WS_BINARY: u8 = 1;
 
-        // Normalized AAD: "openhttpa:" + base_id_string (same as HTTP path)
-        // WB2/CB2 fix: must match the server-side AAD construction.
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.as_bytes());
+fn seal_ws(base_id: &str, kind: u8, plaintext: &[u8]) -> Result<Vec<u8>, JsValue> {
+    with_session(base_id, |s| {
+        let ws = s.ws.as_ref().ok_or_else(|| js_err("no open WebSocket"))?;
+        let counter = ws.sent.get().checked_add(1);
+        let counter = counter.ok_or_else(|| js_err("WS nonce counter overflow"))?;
+        ws.sent.set(counter);
 
-        let count = s.ws_client_counter.get();
-        if count == u64::MAX {
-            return Err(JsValue::from_str("WS nonce counter overflow"));
-        }
-        s.ws_client_counter.set(count + 1);
-
-        let (ws_cwk, ws_cwiv) = s
-            .ws_keys
-            .as_ref()
-            .map_or((&s.keys.client_write_key, &s.keys.client_write_iv), |wk| {
-                (&wk.client_write_key, &wk.client_write_iv)
-            });
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(ws_cwiv);
-        let count_bytes = count.to_be_bytes();
-        for (i, b) in count_bytes.iter().enumerate() {
-            nonce_bytes[4 + i] ^= b;
-        }
-        let nonce = GcmNonce::from_slice(&nonce_bytes);
-
-        // 3. Encrypt: [MSG_BINARY (0x01)] || [plaintext]
-        let mut data = Vec::with_capacity(1 + plaintext.len());
-        data.push(0x01); // MSG_BINARY
-        data.extend_from_slice(plaintext);
-
-        let cipher = Aes256Gcm::new_from_slice(ws_cwk)
-            .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
-
-        let ciphertext = cipher
+        let nonce = record_nonce(&ws.keys.client_write_iv, counter);
+        let data = [&[kind], plaintext].concat();
+        let ciphertext = Aes256Gcm::new_from_slice(&ws.keys.client_write_key)
+            .map_err(js_err)?
             .encrypt(
-                nonce,
+                GcmNonce::from_slice(&nonce),
                 Payload {
                     msg: &data,
-                    aad: &aad,
+                    aad: &record::request_aad(base_id),
                 },
             )
-            .map_err(|e| JsValue::from_str(&format!("encryption failed: {e}")))?;
-
-        let mut frame = Vec::with_capacity(12 + ciphertext.len());
-        frame.extend_from_slice(&nonce_bytes);
-        frame.extend_from_slice(&ciphertext);
-        Ok(frame)
+            .map_err(js_err)?;
+        Ok([&nonce[..], &ciphertext].concat())
     })
 }
 
+/// Open a WebSocket frame. Text comes back as is, binary data hex-encoded.
+///
+/// Fails if a frame was dropped, repeated or reordered on the way.
 #[wasm_bindgen]
 pub fn openhttpa_unseal_ws(base_id: &str, frame: &[u8]) -> Result<String, JsValue> {
-    SESSION.with(|s_ref| {
-        let mut s_opt = s_ref.borrow_mut();
-        let s = s_opt
-            .as_mut()
-            .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
-
-        if s.base_id != base_id {
-            return Err(JsValue::from_str("base_id mismatch"));
-        }
-
-        if frame.len() < 12 + 16 {
-            return Err(JsValue::from_str("frame too short"));
-        }
-
-        // Normalized AAD: "openhttpa:" + base_id_string (same as HTTP path)
-        // WB2/CB2 fix: must match the server-side AAD construction.
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.as_bytes());
-
-        let (nonce_bytes, ciphertext) = frame.split_at(12);
-
-        let (ws_swk, ws_swiv) = s
-            .ws_keys
-            .as_ref()
-            .map_or((&s.keys.server_write_key, &s.keys.server_write_iv), |wk| {
-                (&wk.server_write_key, &wk.server_write_iv)
-            });
-
-        // Anti-replay: Extract counter from nonce and verify it is > ws_server_counter
-        let mut counter_bytes = [0u8; 8];
-        for i in 0..8 {
-            counter_bytes[i] = nonce_bytes[4 + i] ^ ws_swiv[4 + i];
-        }
-        let received_counter = u64::from_be_bytes(counter_bytes);
-        if received_counter <= s.ws_server_counter.get() {
-            return Err(JsValue::from_str(&format!(
-                "WS replay detected: counter {} <= {}",
-                received_counter,
-                s.ws_server_counter.get()
-            )));
-        }
-        s.ws_server_counter.set(received_counter);
-
-        let nonce = GcmNonce::from_slice(nonce_bytes);
-        let cipher = Aes256Gcm::new_from_slice(ws_swk)
-            .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
-
-        let plaintext = cipher
+    with_session(base_id, |s| {
+        let ws = s.ws.as_ref().ok_or_else(|| js_err("no open WebSocket"))?;
+        let counter = ws.received.get() + 1;
+        let expected = record_nonce(&ws.keys.server_write_iv, counter);
+        let ciphertext = frame
+            .strip_prefix(&expected)
+            .ok_or_else(|| js_err("WebSocket frame dropped, repeated or reordered"))?;
+        let plaintext = Aes256Gcm::new_from_slice(&ws.keys.server_write_key)
+            .map_err(js_err)?
             .decrypt(
-                nonce,
+                GcmNonce::from_slice(&expected),
                 Payload {
                     msg: ciphertext,
-                    aad: &aad,
+                    aad: &record::request_aad(base_id),
                 },
             )
-            .map_err(|e| JsValue::from_str(&format!("decryption failed: {e}")))?;
-
-        if plaintext.is_empty() {
-            return Err(JsValue::from_str("empty plaintext"));
+            .map_err(js_err)?;
+        ws.received.set(counter);
+        match plaintext.split_first() {
+            Some((&WS_TEXT, text)) => String::from_utf8(text.to_vec()).map_err(js_err),
+            Some((&WS_BINARY, data)) => Ok(hex::encode(data)),
+            _ => Err(js_err("unknown message type")),
         }
-
-        match plaintext[0] {
-            0x00 => {
-                // MSG_TEXT
-                String::from_utf8(plaintext[1..].to_vec())
-                    .map_err(|e| JsValue::from_str(&format!("invalid utf8: {e}")))
-            }
-            0x01 => {
-                // MSG_BINARY
-                Ok(hex::encode(&plaintext[1..]))
-            }
-            _ => Err(JsValue::from_str("unknown message type")),
-        }
-    })
-}
-
-#[wasm_bindgen]
-pub fn openhttpa_ws_reset(base_id: &str) -> Result<(), JsValue> {
-    SESSION.with(|s_ref| {
-        let mut s_opt = s_ref.borrow_mut();
-        let s = s_opt
-            .as_mut()
-            .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
-
-        if s.base_id != base_id {
-            return Err(JsValue::from_str("base_id mismatch"));
-        }
-
-        s.ws_client_counter.set(1);
-        s.ws_server_counter.set(0);
-        Ok(())
     })
 }
 
@@ -584,11 +465,8 @@ pub fn openhttpa_derive_session(server_json: &str) -> Result<String, JsValue> {
         *s.borrow_mut() = Some(SessionState {
             base_id: resp.base_id,
             keys: session_keys,
-            ws_keys: None,
+            ws: None,
             counter: Cell::new(1),
-            server_counter: Cell::new(1),
-            ws_client_counter: Cell::new(1),
-            ws_server_counter: Cell::new(0), // Server starts at 1, so last_received=0
         });
     });
 
@@ -706,11 +584,7 @@ pub fn openhttpa_seal(base_id: &str, plaintext: &str) -> Result<String, JsValue>
         aad.extend_from_slice(base_id.as_bytes());
 
         // Get current counter and increment atomically.
-        let count = s.counter.get();
-        if count == u64::MAX {
-            return Err(JsValue::from_str("nonce counter overflow"));
-        }
-        s.counter.set(count + 1);
+        let count = s.next_counter()?;
 
         // Build nonce: IV XOR counter (TLS 1.3 §5.3).
         let mut nonce_bytes = [0u8; 12];
@@ -776,11 +650,7 @@ pub fn openhttpa_seal_with_ahl(
         aad.extend_from_slice(base_id.as_bytes());
 
         // 1. Get current counter and increment.
-        let count = s.counter.get();
-        if count == u64::MAX {
-            return Err(JsValue::from_str("nonce counter overflow"));
-        }
-        s.counter.set(count + 1);
+        let count = s.next_counter()?;
 
         // 2. Build nonce: IV XOR counter.
         let mut nonce_bytes = [0u8; 12];
@@ -863,139 +733,91 @@ pub fn openhttpa_seal_with_ahl(
     })
 }
 
+fn chain_hash(prev: &[u8; 48], ciphertext: &[u8]) -> [u8; 48] {
+    let mut h = sha2::Sha384::new();
+    h.update(prev);
+    h.update(ciphertext);
+    h.finalize().into()
+}
+
+fn parse_hash(hex_hash: &str) -> Result<[u8; 48], JsValue> {
+    let mut hash = [0; 48];
+    hex::decode_to_slice(hex_hash, &mut hash).map_err(js_err)?;
+    Ok(hash)
+}
+
+/// Encrypt one frame of a streamed request.
+///
+/// `request` is the counter in the request's `Attest-Ticket`. Pass 48 zero bytes
+/// in hex as the first `prev_hash_hex`, then each returned `next_hash`. The last
+/// frame must have `last` set, or the server reports a truncated stream.
 #[wasm_bindgen]
 pub fn openhttpa_seal_chunk(
     base_id: &str,
+    request: u64,
     plaintext: &str,
     prev_hash_hex: &str,
+    last: bool,
 ) -> Result<JsValue, JsValue> {
-    SESSION.with(|s_ref| {
-        let mut s_opt = s_ref.borrow_mut();
-        let s = s_opt
-            .as_mut()
-            .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
-
-        if s.base_id != base_id {
-            return Err(JsValue::from_str("base_id mismatch"));
-        }
-
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.as_bytes());
-
-        let prev_hash =
-            hex::decode(prev_hash_hex).map_err(|_| JsValue::from_str("invalid hash hex"))?;
-        let mut chunk_aad = aad.clone();
-        chunk_aad.extend_from_slice(&prev_hash);
-
-        let count = s.counter.get();
-        s.counter.set(count + 1);
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(&s.keys.client_write_iv);
-        let count_bytes = count.to_be_bytes();
-        for (i, b) in count_bytes.iter().enumerate() {
-            nonce_bytes[4 + i] ^= b;
-        }
-        let nonce = GcmNonce::from_slice(&nonce_bytes);
-
-        let cipher = Aes256Gcm::new_from_slice(&s.keys.client_write_key)
-            .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
-
-        let ciphertext = cipher
+    with_session(base_id, |s| {
+        let prev = parse_hash(prev_hash_hex)?;
+        let counter = s.counter.get();
+        s.counter.set(
+            counter
+                .checked_add(1)
+                .ok_or_else(|| JsValue::from_str("nonce counter overflow"))?,
+        );
+        let ciphertext = Aes256Gcm::new_from_slice(&s.keys.client_write_key)
+            .map_err(js_err)?
             .encrypt(
-                nonce,
+                GcmNonce::from_slice(&record_nonce(&s.keys.client_write_iv, counter)),
                 Payload {
                     msg: plaintext.as_bytes(),
-                    aad: &chunk_aad,
+                    aad: &record::frame_aad(base_id, request, &prev, last),
                 },
             )
-            .map_err(|e| JsValue::from_str(&format!("encryption failed: {e}")))?;
-
-        let mut hasher = sha2::Sha384::new();
-        hasher.update(&prev_hash);
-        hasher.update(&ciphertext);
-        let next_hash = hasher.finalize();
-
-        let res = serde_json::json!({
-            "counter": count,
-            "ciphertext": hex::encode(&ciphertext),
+            .map_err(js_err)?;
+        let next_hash = chain_hash(&prev, &ciphertext);
+        let frame = record::StreamFrame {
+            counter,
+            last,
+            ciphertext,
+        };
+        serde_wasm_bindgen::to_value(&serde_json::json!({
+            "frame": hex::encode(frame.encode().map_err(js_err)?),
             "next_hash": hex::encode(next_hash),
-        });
-
-        serde_wasm_bindgen::to_value(&res)
-            .map_err(|e| JsValue::from_str(&format!("json error: {e}")))
+        }))
+        .map_err(js_err)
     })
 }
 
+/// Decrypt one frame of a streamed response.
+///
+/// `frame` is a whole frame including its 12-byte header. The result has `last`
+/// set on the frame that ends the stream: if the connection ends before that
+/// frame, the response was cut short and must not be treated as complete.
 #[wasm_bindgen]
 pub fn openhttpa_unseal_chunk(
     base_id: &str,
-    frame_bytes: &[u8],
+    request: u64,
+    frame: &[u8],
     prev_hash_hex: &str,
 ) -> Result<JsValue, JsValue> {
-    SESSION.with(|s_ref| {
-        let mut s_opt = s_ref.borrow_mut();
-        let s = s_opt
-            .as_mut()
-            .ok_or_else(|| JsValue::from_str("no active `OpenHTTPA` session"))?;
-
-        if s.base_id != base_id {
-            return Err(JsValue::from_str("base_id mismatch"));
-        }
-
-        if frame_bytes.len() < 8 {
-            return Err(JsValue::from_str("frame too short"));
-        }
-
-        let counter =
-            u64::from_be_bytes(frame_bytes[..8].try_into().expect("Length verified >= 8"));
-        let ciphertext = &frame_bytes[8..];
-
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.as_bytes());
-
-        let prev_hash =
-            hex::decode(prev_hash_hex).map_err(|_| JsValue::from_str("invalid hash hex"))?;
-        let mut chunk_aad = aad.clone();
-        chunk_aad.extend_from_slice(&prev_hash);
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(&s.keys.server_write_iv);
-        let count_bytes = counter.to_be_bytes();
-        for (i, b) in count_bytes.iter().enumerate() {
-            nonce_bytes[4 + i] ^= b;
-        }
-        let nonce = GcmNonce::from_slice(&nonce_bytes);
-
-        let cipher = Aes256Gcm::new_from_slice(&s.keys.server_write_key)
-            .map_err(|e| JsValue::from_str(&format!("cipher init: {e}")))?;
-
-        let plaintext = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: &chunk_aad,
-                },
-            )
-            .map_err(|e| JsValue::from_str(&format!("decryption failed: {e}")))?;
-
-        // Update the server counter to prevent desync for subsequent non-streaming responses
-        if counter >= s.server_counter.get() {
-            s.server_counter.set(counter + 1);
-        }
-
-        let mut hasher = sha2::Sha384::new();
-        hasher.update(&prev_hash);
-        hasher.update(ciphertext);
-        let next_hash = hasher.finalize();
-
-        let res = serde_json::json!({
-            "plaintext": String::from_utf8_lossy(&plaintext).into_owned(),
-            "next_hash": hex::encode(next_hash),
-        });
-
-        serde_wasm_bindgen::to_value(&res)
-            .map_err(|e| JsValue::from_str(&format!("json error: {e}")))
+    with_session(base_id, |s| {
+        let prev = parse_hash(prev_hash_hex)?;
+        let mut decoder = record::FrameDecoder::default();
+        decoder.push(frame);
+        let frame = decoder
+            .next_frame()
+            .map_err(js_err)?
+            .ok_or_else(|| JsValue::from_str("incomplete frame"))?;
+        let aad = record::frame_aad(base_id, request, &prev, frame.last);
+        let plaintext = open_record(s, frame.counter, &aad, &frame.ciphertext)?;
+        serde_wasm_bindgen::to_value(&serde_json::json!({
+            "plaintext": String::from_utf8(plaintext).map_err(js_err)?,
+            "next_hash": hex::encode(chain_hash(&prev, &frame.ciphertext)),
+            "last": frame.last,
+        }))
+        .map_err(js_err)
     })
 }

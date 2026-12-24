@@ -7070,6 +7070,7 @@ version = "0.1.1"
 dependencies = [
  "bytes",
  "futures",
+ "hmac 0.13.0",
  "http",
  "openhttpa-attestation",
  "openhttpa-crypto",
@@ -7241,9 +7242,11 @@ dependencies = [
  "axum",
  "base64ct",
  "bytes",
+ "futures",
  "hex",
  "hmac 0.13.0",
  "hpke",
+ "http",
  "http-body-util",
  "hyper",
  "openhttpa-attestation",
@@ -7262,6 +7265,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber 0.3.23",
 ]
@@ -7294,6 +7298,7 @@ dependencies = [
  "openhttpa-crypto",
  "openhttpa-headers",
  "openhttpa-proto",
+ "openhttpa-server",
  "openhttpa-tee",
  "openhttpa-transport",
  "openhttpa-zk",
@@ -7362,20 +7367,11 @@ name = "openhttpa-nginx"
 version = "0.1.1"
 dependencies = [
  "bindgen 0.72.1",
- "dashmap",
- "hex",
- "lazy_static",
- "log",
  "ngx",
  "openhttpa-core",
- "openhttpa-crypto",
- "openhttpa-proto",
  "openhttpa-server",
  "openhttpa-tee",
- "rand 0.10.3",
- "serde",
  "serde_json",
- "threadpool",
  "tokio",
 ]
 
@@ -7469,6 +7465,7 @@ version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "base64ct",
  "bloomfilter",
  "bytes",
  "dashmap",
@@ -7497,7 +7494,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-tungstenite",
  "tower",
  "tracing",
 ]

@@ -43,7 +43,7 @@ declare global {
         query: string | null,
         headers_json: string,
       ): string;
-      openhttpa_unseal(base_id: string, ciphertext: string): string;
+      openhttpa_unseal(base_id: string, request: bigint, nonce: bigint, ciphertext: string): string;
     };
     WASM_SESSION: { base_id: string; transcript_hash: string } | null;
   }
@@ -298,8 +298,7 @@ test.describe('AHL MAC Verification', () => {
 
   test('sequential submissions for all three parties all return 200', async ({ page }) => {
     // Exercises the full submit path three times with monotonically increasing
-    // nonces, including the mandatory openhttpa_unseal of each server response
-    // to keep the server_counter in sync.
+    // nonces, and opens each server response as the answer to its own request.
     await doHandshake(page);
 
     const statuses = await page.evaluate(async () => {
@@ -338,9 +337,20 @@ test.describe('AHL MAC Verification', () => {
           },
           body: JSON.stringify({ ciphertext: sealed.ciphertext }),
         });
-        // Unseal server response to advance server_counter and keep WASM in sync.
         const enc = await resp.json();
-        window.wasmModule.openhttpa_unseal(proof.base_id, enc.ciphertext);
+        const open = (request: number) =>
+          window.wasmModule.openhttpa_unseal(
+            proof.base_id,
+            BigInt(request),
+            BigInt(enc.nonce),
+            enc.ciphertext,
+          );
+        open(sealed.counter);
+        // The same bytes must not open as the answer to another request.
+        try {
+          open(sealed.counter + 1);
+          results.push(-1);
+        } catch {}
         results.push(resp.status);
       }
 

@@ -18,12 +18,10 @@ use std::os::raw::c_char;
 use tokio::runtime::Runtime;
 
 use openhttpa_client::OpenHttpaClient;
-use openhttpa_core::handshake::{AtHsExecutor, AtHsRequest, ClientKeyShare};
-use openhttpa_core::session::{AttestSession, ReplayStrategy};
-use openhttpa_crypto::aead::{AeadAlgorithm, AeadKey, AeadNonce};
+use openhttpa_core::handshake::AtHsExecutor;
 use openhttpa_llm::{ChatMessage, Role};
-use openhttpa_proto::{AtbId, CipherSuite, ProtocolVersion};
 use openhttpa_server::AtbRegistry;
+use openhttpa_server::json_handshake::JsonHandshake;
 
 pub struct OpenHttpaCtx {
     pub rt: Runtime,
@@ -213,6 +211,9 @@ pub unsafe extern "C" fn openhttpa_confidential_chat(
 
 /// Handle a server-side `OpenHTTPA` handshake request.
 ///
+/// Takes and returns the JSON of `openhttpa_server::json_handshake`, evidence
+/// included. Returns null if the handshake fails.
+///
 /// # Safety
 ///
 /// The `request_json` pointer must be a valid, null-terminated C string.
@@ -229,228 +230,134 @@ pub unsafe extern "C" fn openhttpa_server_handshake(
             .to_str()
             .unwrap_or("");
 
-        #[derive(serde::Deserialize)]
-        struct HandshakeBody {
-            client_random: String,
-            client_challenge: String,
-            ecdhe_public: String,
-            mlkem_public: String,
-        }
-
-        let body: HandshakeBody = match serde_json::from_str(req_str) {
-            Ok(b) => b,
-            Err(_) => return std::ptr::null_mut(),
-        };
-
-        let client_random = hex::decode(&body.client_random).unwrap_or_default();
-        let client_challenge = hex::decode(&body.client_challenge).unwrap_or_default();
-        if client_random.len() != 32 || client_challenge.len() != 48 {
+        let Ok(request) = serde_json::from_str(req_str) else {
             return std::ptr::null_mut();
-        }
-
-        let share = ClientKeyShare {
-            ecdhe_public: hex::decode(&body.ecdhe_public).unwrap_or_default(),
-            mlkem_public: hex::decode(&body.mlkem_public).unwrap_or_default(),
-            signature_alg: Some(openhttpa_core::handshake::SIG_ALG_ML_DSA_65),
         };
-
-        let mut cr = std::array::from_fn::<u8, 32, _>(|i| (i % 255) as u8);
-        cr.copy_from_slice(&client_random);
-        let mut cc = std::array::from_fn::<u8, 48, _>(|i| (i % 255) as u8);
-        cc.copy_from_slice(&client_challenge);
-
-        let hs_req = AtHsRequest {
-            client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
-            client_versions: &[ProtocolVersion::V2],
-            client_random: &cr,
-            client_challenge: &cc,
-            client_share: &share,
-            client_quotes: &[],
-            atb_ttl_secs: 3600,
-            provenance: None,
+        let ctx = unsafe { &*ctx };
+        let handshake = JsonHandshake {
+            executor: &ctx.executor,
+            registry: &ctx.registry,
+            tee: &*ctx.tee,
+            verifier: None,
+            identity_key: None,
+            ttl: std::time::Duration::from_secs(3600),
         };
-
-        let ctx_ref = unsafe { &*ctx };
-        let result = ctx_ref.rt.block_on(async {
-            ctx_ref
-                .executor
-                .execute_server(&hs_req, Some(&*ctx_ref.tee), None, None)
-                .await
-        });
-
-        match result {
-            Ok((suite, version, server_share, hs_res)) => {
-                let session = AttestSession::new(
-                    hs_res.atb_id.clone(),
-                    suite,
-                    version,
-                    hs_res.session_keys.clone(),
-                    hs_res.expires_at,
-                    ReplayStrategy::default(),
-                    hs_res.client_attestation_result.clone(),
-                );
-                if ctx_ref.registry.insert(session).is_err() {
-                    return std::ptr::null_mut();
-                }
-
-                let resp = serde_json::json!({
-                    "base_id": hs_res.atb_id.to_string(),
-                    "server_ecdhe_public": hex::encode(server_share.ecdhe_public),
-                    "mlkem_ciphertext": hex::encode(server_share.mlkem_ciphertext),
-                    "transcript_hash": hex::encode(hs_res.transcript_hash),
-                });
-
-                CString::new(resp.to_string())
-                    .map(CString::into_raw)
-                    .unwrap_or(std::ptr::null_mut())
-            }
-            Err(_) => std::ptr::null_mut(),
-        }
+        ctx.rt
+            .block_on(handshake.answer(&request))
+            .ok()
+            .and_then(|response| serde_json::to_string(&response).ok())
+            .and_then(|json| CString::new(json).ok())
+            .map_or(std::ptr::null_mut(), CString::into_raw)
     }))
     .unwrap_or(std::ptr::null_mut())
 }
 
-/// Decrypt a server-side `OpenHTTPA` request payload.
+/// Check and decrypt a server-side `OpenHTTPA` trusted request.
+///
+/// `method`, `target` (path and query), `authority` (the `Host` header) and
+/// `headers_json` (an object of header names and values) are those of the request
+/// as it was received. Together with the `Attest-Ticket` header they prove that
+/// the client sent this body to this resource, once.
+///
+/// Returns the hex plaintext and stores the request number, which
+/// [`openhttpa_server_encrypt`] needs, in `request_out`. Returns null if the
+/// request is not authentic or was seen before.
 ///
 /// # Safety
 ///
-/// Both `atb_id_str` and `ciphertext_hex` must be valid, null-terminated C strings.
+/// `ctx` must come from [`openhttpa_ctx_new`], `request_out` must be valid for
+/// writes, and all strings must be valid and null-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn openhttpa_server_decrypt(
     ctx: *mut OpenHttpaCtx,
     atb_id_str: *const c_char,
-    nonce_val: u64,
+    method: *const c_char,
+    target: *const c_char,
+    authority: *const c_char,
+    headers_json: *const c_char,
     ciphertext_hex: *const c_char,
+    request_out: *mut u64,
 ) -> *mut c_char {
-    if ctx.is_null() || atb_id_str.is_null() || ciphertext_hex.is_null() {
+    let strings = [
+        atb_id_str,
+        method,
+        target,
+        authority,
+        headers_json,
+        ciphertext_hex,
+    ];
+    if ctx.is_null() || request_out.is_null() || strings.iter().any(|s| s.is_null()) {
         return std::ptr::null_mut();
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let id_str = unsafe { CStr::from_ptr(atb_id_str) }.to_str().unwrap_or("");
-        let id: AtbId = match id_str.parse() {
-            Ok(i) => i,
-            Err(_) => return std::ptr::null_mut(),
-        };
-
-        let ciphertext = match hex::decode(
-            unsafe { CStr::from_ptr(ciphertext_hex) }
-                .to_str()
-                .unwrap_or(""),
-        ) {
-            Ok(b) => b,
-            Err(_) => return std::ptr::null_mut(),
-        };
-
-        let ctx_ref = unsafe { &*ctx };
-        let session = match ctx_ref.registry.get(&id) {
-            Some(s) => s,
-            None => return std::ptr::null_mut(),
-        };
-
-        let result = session.with_keys_for_trr(nonce_val, |keys, _| {
-            let mut nonce_bytes = std::array::from_fn::<u8, 12, _>(|i| (i % 255) as u8);
-            nonce_bytes.copy_from_slice(&keys.client_write_iv);
-            let count_bytes = nonce_val.to_be_bytes();
-            for (i, b) in count_bytes.iter().enumerate() {
-                nonce_bytes[4 + i] ^= b;
-            }
-
-            let aead_nonce = AeadNonce(nonce_bytes);
-            let aead_key =
-                AeadKey::new(AeadAlgorithm::Aes256Gcm, &keys.client_write_key).map_err(|_| ())?;
-
-            let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-            aad.extend_from_slice(id_str.as_bytes());
-
-            let mut data = ciphertext.clone();
-            let pt_slice = aead_key
-                .open_in_place(&aead_nonce, &aad, &mut data)
-                .map_err(|_| ())?;
-            Ok::<Vec<u8>, ()>(pt_slice.to_vec())
-        });
-
-        match result {
-            Ok(Ok(plaintext)) => CString::new(hex::encode(plaintext))
-                .map(CString::into_raw)
-                .unwrap_or(std::ptr::null_mut()),
-            _ => std::ptr::null_mut(),
+    let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_str().ok();
+        let session = unsafe { &*ctx }
+            .registry
+            .get(&text(atb_id_str)?.parse().ok()?)?;
+        let target: http::uri::PathAndQuery = text(target)?.parse().ok()?;
+        let headers: std::collections::HashMap<String, String> =
+            serde_json::from_str(text(headers_json)?).ok()?;
+        let mut map = http::HeaderMap::new();
+        for (k, v) in headers {
+            let name: http::HeaderName = k.parse().ok()?;
+            map.insert(name, v.parse().ok()?);
         }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+        let ciphertext = hex::decode(text(ciphertext_hex)?).ok()?;
+
+        let request = session
+            .accept_ticket(
+                text(method)?,
+                target.path(),
+                target.query(),
+                text(authority)?,
+                &map,
+            )
+            .ok()?;
+        let plaintext = session.open_request(request, ciphertext).ok()?;
+        Some((request, CString::new(hex::encode(plaintext)).ok()?))
+    }));
+    let Ok(Some((request, plaintext))) = opened else {
+        return std::ptr::null_mut();
+    };
+    unsafe { request_out.write(request) };
+    plaintext.into_raw()
 }
 
-/// Encrypt a server-side `OpenHTTPA` response payload.
+/// Encrypt the response to a trusted request.
+///
+/// `request` is the number [`openhttpa_server_decrypt`] stored for that request.
+/// Returns the JSON body to send, or null on error.
 ///
 /// # Safety
 ///
-/// Both `atb_id_str` and `plaintext_hex` must be valid, null-terminated C strings.
+/// `ctx` must come from [`openhttpa_ctx_new`], and both strings must be valid and
+/// null-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn openhttpa_server_encrypt(
     ctx: *mut OpenHttpaCtx,
     atb_id_str: *const c_char,
+    request: u64,
     plaintext_hex: *const c_char,
 ) -> *mut c_char {
     if ctx.is_null() || atb_id_str.is_null() || plaintext_hex.is_null() {
         return std::ptr::null_mut();
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let id_str = unsafe { CStr::from_ptr(atb_id_str) }.to_str().unwrap_or("");
-        let id: AtbId = match id_str.parse() {
-            Ok(i) => i,
-            Err(_) => return std::ptr::null_mut(),
-        };
-
-        let plaintext = match hex::decode(
-            unsafe { CStr::from_ptr(plaintext_hex) }
-                .to_str()
-                .unwrap_or(""),
-        ) {
-            Ok(b) => b,
-            Err(_) => return std::ptr::null_mut(),
-        };
-
-        let ctx_ref = unsafe { &*ctx };
-        let session = match ctx_ref.registry.get(&id) {
-            Some(s) => s,
-            None => return std::ptr::null_mut(),
-        };
-
-        let result = session.with_keys_for_trs(|keys, counter| {
-            let mut nonce_bytes = std::array::from_fn::<u8, 12, _>(|i| (i % 255) as u8);
-            nonce_bytes.copy_from_slice(&keys.server_write_iv);
-            let count_bytes = counter.to_be_bytes();
-            for (i, b) in count_bytes.iter().enumerate() {
-                nonce_bytes[4 + i] ^= b;
-            }
-
-            let aead_nonce = AeadNonce(nonce_bytes);
-            let aead_key =
-                AeadKey::new(AeadAlgorithm::Aes256Gcm, &keys.server_write_key).map_err(|_| ())?;
-
-            let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-            aad.extend_from_slice(id_str.as_bytes());
-
-            let mut data = plaintext.clone();
-            aead_key
-                .seal_in_place(&aead_nonce, &aad, &mut data)
-                .map_err(|_| ())?;
-            Ok::<(Vec<u8>, u64), ()>((data, counter))
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_str().ok();
+        let session = unsafe { &*ctx }
+            .registry
+            .get(&text(atb_id_str)?.parse().ok()?)?;
+        let plaintext = hex::decode(text(plaintext_hex)?).ok()?;
+        let (nonce, ciphertext) = session.seal_response(request, &plaintext).ok()?;
+        let body = serde_json::json!({
+            "nonce": nonce,
+            "ciphertext": hex::encode(ciphertext),
         });
-
-        match result {
-            Ok(Ok((ciphertext, counter))) => {
-                let resp = serde_json::json!({
-                    "ciphertext": hex::encode(ciphertext),
-                    "nonce": counter,
-                });
-                CString::new(resp.to_string())
-                    .map(CString::into_raw)
-                    .unwrap_or(std::ptr::null_mut())
-            }
-            _ => std::ptr::null_mut(),
-        }
+        CString::new(body.to_string()).ok()
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .ok()
+    .flatten()
+    .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 /// Free a string returned by any of the `openhttpa_*` functions.
@@ -468,6 +375,8 @@ pub unsafe extern "C" fn openhttpa_free_string(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openhttpa_core::session::{AttestSession, ReplayStrategy};
+    use openhttpa_proto::{CipherSuite, ProtocolVersion};
     use std::ffi::CString;
 
     #[test]
@@ -543,59 +452,67 @@ mod tests {
         let keys =
             openhttpa_crypto::hkdf::SessionKeys::derive(ss.as_bytes(), &transcript_hash).unwrap();
 
-        // 3. Client Seal (TrR)
-        let plaintext = b"Hello Server";
-        let nonce_val = 1u64;
-        let mut nonce_bytes = std::array::from_fn::<u8, 12, _>(|i| (i % 255) as u8);
-        nonce_bytes.copy_from_slice(&keys.client_write_iv);
-        let count_bytes = nonce_val.to_be_bytes();
-        for (i, b) in count_bytes.iter().enumerate() {
-            nonce_bytes[4 + i] ^= b;
-        }
-        let aead_nonce = AeadNonce(nonce_bytes);
-        let aead_key = AeadKey::new(AeadAlgorithm::Aes256Gcm, &keys.client_write_key).unwrap();
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.as_bytes());
-        let mut data = plaintext.to_vec();
-        aead_key
-            .seal_in_place(&aead_nonce, &aad, &mut data)
-            .unwrap();
+        let client = AttestSession::new(
+            base_id.parse().unwrap(),
+            CipherSuite::X25519MlKem768Aes256GcmSha384,
+            ProtocolVersion::V2,
+            keys,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            ReplayStrategy::default(),
+            None,
+        );
 
-        // 4. Server Decrypt
-        let c_id = CString::new(base_id.clone()).unwrap();
+        // 3. Client request
+        let mut headers = http::HeaderMap::new();
+        let (request, data) = client
+            .seal_request("POST", "/a", Some("b=1"), "host", &mut headers, b"hi", None)
+            .unwrap();
+        let headers: std::collections::HashMap<_, _> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+            .collect();
+        let headers = CString::new(serde_json::to_string(&headers).unwrap()).unwrap();
+        let c_id = CString::new(base_id).unwrap();
         let c_cipher = CString::new(hex::encode(data)).unwrap();
-        let plain_hex_ptr =
-            unsafe { openhttpa_server_decrypt(ctx, c_id.as_ptr(), nonce_val, c_cipher.as_ptr()) };
-        assert!(!plain_hex_ptr.is_null());
-        let plain_hex = unsafe { CStr::from_ptr(plain_hex_ptr).to_str().unwrap() };
-        let decrypted = hex::decode(plain_hex).unwrap();
-        assert_eq!(decrypted, plaintext);
-        unsafe { openhttpa_free_string(plain_hex_ptr) };
 
-        // 5. Server Encrypt (TrS)
-        let c_reply = CString::new(hex::encode(b"Hello Client")).unwrap();
-        let enc_json_ptr =
-            unsafe { openhttpa_server_encrypt(ctx, c_id.as_ptr(), c_reply.as_ptr()) };
-        let enc_json = unsafe { CStr::from_ptr(enc_json_ptr).to_str().unwrap() };
-        let enc_val: serde_json::Value = serde_json::from_str(enc_json).unwrap();
-        let s_ciphertext = hex::decode(enc_val["ciphertext"].as_str().unwrap()).unwrap();
-        let s_nonce_val = enc_val["nonce"].as_u64().unwrap();
-        unsafe { openhttpa_free_string(enc_json_ptr) };
+        // 4. Server decrypt: only for the resource the client named, and once.
+        let mut got = 0;
+        let mut decrypt = |target: &str| {
+            let target = CString::new(target).unwrap();
+            let p = unsafe {
+                openhttpa_server_decrypt(
+                    ctx,
+                    c_id.as_ptr(),
+                    c"POST".as_ptr(),
+                    target.as_ptr(),
+                    c"host".as_ptr(),
+                    headers.as_ptr(),
+                    c_cipher.as_ptr(),
+                    &mut got,
+                )
+            };
+            (!p.is_null()).then(|| {
+                let plain = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+                unsafe { openhttpa_free_string(p) };
+                hex::decode(plain).unwrap()
+            })
+        };
+        assert_eq!(decrypt("/other?b=1"), None);
+        assert_eq!(decrypt("/a?b=2"), None);
+        assert_eq!(decrypt("/a?b=1").unwrap(), b"hi");
+        assert_eq!(decrypt("/a?b=1"), None);
+        assert_eq!(got, request);
 
-        // 6. Client Unseal
-        let mut s_nonce_bytes = std::array::from_fn::<u8, 12, _>(|i| (i % 255) as u8);
-        s_nonce_bytes.copy_from_slice(&keys.server_write_iv);
-        let s_count_bytes = s_nonce_val.to_be_bytes();
-        for (i, b) in s_count_bytes.iter().enumerate() {
-            s_nonce_bytes[4 + i] ^= b;
-        }
-        let s_aead_nonce = AeadNonce(s_nonce_bytes);
-        let s_aead_key = AeadKey::new(AeadAlgorithm::Aes256Gcm, &keys.server_write_key).unwrap();
-        let mut s_data = s_ciphertext;
-        let s_decrypted = s_aead_key
-            .open_in_place(&s_aead_nonce, &aad, &mut s_data)
-            .unwrap();
-        assert_eq!(s_decrypted, b"Hello Client");
+        // 5. Server encrypt: opens as the response to this request only.
+        let c_reply = CString::new(hex::encode(b"bye")).unwrap();
+        let p = unsafe { openhttpa_server_encrypt(ctx, c_id.as_ptr(), got, c_reply.as_ptr()) };
+        let reply: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(p) }.to_str().unwrap()).unwrap();
+        unsafe { openhttpa_free_string(p) };
+        let nonce = reply["nonce"].as_u64().unwrap();
+        let ct = hex::decode(reply["ciphertext"].as_str().unwrap()).unwrap();
+        assert!(client.open_response(got + 1, nonce, ct.clone()).is_err());
+        assert_eq!(client.open_response(got, nonce, ct).unwrap(), b"bye");
         unsafe { openhttpa_ctx_free(ctx) };
     }
 }

@@ -185,25 +185,23 @@ test.describe('Attested WebSocket Demo', () => {
     await page.goto('/');
     await page.click('a[href="#websocket"]');
 
-    // We manually trigger a connection with a non-existent AtbId
-    await page.evaluate(() => {
-      const badUrl =
-        (window.location.protocol === 'https:' ? 'wss://' : 'ws://') +
-        window.location.host +
-        '/api/ws';
-      const badProto = 'atb-id-00000000-0000-0000-0000-000000000000';
-      const ws = new WebSocket(badUrl, badProto);
-      ws.onopen = () => console.log('BAD_WS_OPENED');
-      ws.onerror = () => console.log('BAD_WS_ERROR');
+    // A session id alone, or a ticket for an unknown session, must not connect.
+    const outcomes = await page.evaluate(async () => {
+      const url = location.origin.replace(/^http/, 'ws') + '/api/ws';
+      const id = '00000000-0000-0000-0000-000000000000';
+      const attempts = [[], ['openhttpa'], ['openhttpa', `openhttpa.ticket.${id}.AAAA`]];
+      return Promise.all(
+        attempts.map(
+          (protocols) =>
+            new Promise((resolve) => {
+              const ws = new WebSocket(url, protocols);
+              ws.onopen = () => resolve('opened');
+              ws.onerror = () => resolve('refused');
+            }),
+        ),
+      );
     });
-
-    // Check for error in protocol log or console (the server should return 401/400)
-    // Wait, Axum's WebSocketUpgrade might not even finish the handshake.
-    // In our backend, we check Attest-Base-ID before upgrading.
-
-    // Actually, we can check the nginx logs or just ensure it doesn't connect.
-    // Let's check for the error message in the backend log if we could,
-    // but here we just check that the UI doesn't show "Connected".
+    expect(outcomes).toEqual(['refused', 'refused', 'refused']);
   });
 
   test('edge case: rapid reconnection', async ({ page }) => {

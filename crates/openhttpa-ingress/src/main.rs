@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright 2026 The OpenHTTPA Foundation (openhttpa.org)
-//! Experimental TEE-native ingress. **Not usable yet**: the handshake response carries neither the
-//! server's key share nor its evidence, so no client can derive the session keys; clients are not
-//! authenticated; and events are logged, not sent to a broker.
+//! Experimental TEE-native ingress. **Not usable yet**: events are logged, not
+//! sent to a broker, and clients are not authenticated.
 #![deny(clippy::unwrap_used)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 

@@ -4,20 +4,19 @@
 package main
 
 import (
-	"bufio"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
-	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	hcf "github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	caddycmd "github.com/caddyserver/caddy/v2/cmd"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	_ "github.com/caddyserver/caddy/v2/modules/standard"
 	"github.com/openhttpa/openhttpa-go"
 )
@@ -39,7 +38,8 @@ const MaxResponseBodySize = 10 * 1024 * 1024 // 10MB limit
 
 // OpenHttpa is a Caddy module that enables OpenHTTPA features.
 type OpenHttpa struct {
-	// Add config fields if needed
+	// StrictAttestation refuses requests that are not sealed in a session.
+	StrictAttestation bool `json:"strict_attestation,omitempty"`
 }
 
 // CaddyModule returns the Caddy module information.
@@ -65,7 +65,7 @@ func (h *OpenHttpa) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		if err != nil {
 			return caddyhttp.Error(http.StatusBadRequest, err)
 		}
-		
+
 		resp, err := openhttpa.ServerHandshake(string(body))
 		if err != nil {
 			return caddyhttp.Error(http.StatusForbidden, err)
@@ -77,12 +77,6 @@ func (h *OpenHttpa) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 
 	// Handle Trusted Request (TrR)
 	if atbID := r.Header.Get("Attest-Base-ID"); atbID != "" {
-		nonceStr := r.Header.Get("Attest-Nonce")
-		var nonce uint64
-		if n, err := fmt.Sscanf(nonceStr, "%d", &nonce); err != nil || n != 1 {
-			return caddyhttp.Error(http.StatusBadRequest, fmt.Errorf("invalid Attest-Nonce header"))
-		}
-
 		// [M-01 Hardening] Limit request size
 		limitedBody := io.LimitReader(r.Body, MaxResponseBodySize)
 		body, err := io.ReadAll(limitedBody)
@@ -97,7 +91,7 @@ func (h *OpenHttpa) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 			return caddyhttp.Error(http.StatusBadRequest, err)
 		}
 
-		plaintextHex, err := openhttpa.ServerDecrypt(atbID, nonce, trr.Ciphertext)
+		plaintextHex, request, err := openhttpa.ServerDecrypt(r, trr.Ciphertext)
 		if err != nil {
 			return caddyhttp.Error(http.StatusForbidden, err)
 		}
@@ -110,15 +104,19 @@ func (h *OpenHttpa) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		// Replace request body with decrypted plaintext
 		r.Body = io.NopCloser(strings.NewReader(plaintext))
 		r.ContentLength = int64(len(plaintextBytes))
+		r.Header.Set("Content-Length", fmt.Sprint(len(plaintextBytes)))
+		// Conditional, partial and compressed answers make no sense once sealed.
+		for _, name := range []string{"Accept-Encoding", "Range", "If-None-Match", "If-Modified-Since"} {
+			r.Header.Del(name)
+		}
 
 		// [H-04 Hardening] Intercept response for TrS without full buffering if possible.
-		// For now, we still need to buffer to encrypt the full payload as OpenHTTPA v0.1.0 
-		// uses monolithic AEAD for simplicity. However, we add an explicit size check 
+		// For now, we still need to buffer to encrypt the full payload as OpenHTTPA v0.1.0
+		// uses monolithic AEAD for simplicity. However, we add an explicit size check
 		// during capture to prevent memory exhaustion.
 		rw := &responseInterceptor{
-			ResponseWriter: w, 
+			ResponseWriter: w,
 			body:           new(strings.Builder),
-			status:         http.StatusOK,
 			maxSize:        MaxResponseBodySize,
 		}
 		err = next.ServeHTTP(rw, r)
@@ -126,60 +124,81 @@ func (h *OpenHttpa) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 			return err
 		}
 
+		// Handlers may ignore a failed write. Never seal half a response.
+		if rw.tooBig {
+			return caddyhttp.Error(http.StatusBadGateway, fmt.Errorf("response is too large to seal"))
+		}
+
 		// Encrypt response
 		respPlaintextHex := hex.EncodeToString([]byte(rw.body.String()))
-		ciphertext, err := openhttpa.ServerEncrypt(atbID, respPlaintextHex)
+		ciphertext, err := openhttpa.ServerEncrypt(atbID, request, respPlaintextHex)
 		if err != nil {
 			return caddyhttp.Error(http.StatusInternalServerError, err)
 		}
 
-		// Send encrypted response
+		// Send encrypted response. These describe the plaintext body.
+		for _, name := range []string{"Content-Length", "Content-Encoding", "Etag", "Accept-Ranges"} {
+			w.Header().Del(name)
+		}
 		w.Header().Set("Content-Type", "application/json")
+		if rw.status == 0 {
+			rw.status = http.StatusOK
+		}
 		w.WriteHeader(rw.status)
 		w.Write([]byte(ciphertext))
 		return nil
 	}
 
+	if h.StrictAttestation {
+		return caddyhttp.Error(http.StatusUnauthorized, fmt.Errorf("not an attested request"))
+	}
 	return next.ServeHTTP(w, r)
 }
 
+// responseInterceptor holds a response back until it is encrypted. It must not
+// offer http.Flusher or http.Hijacker: both would let the handler write
+// plaintext straight to the client.
 type responseInterceptor struct {
 	http.ResponseWriter
 	body    *strings.Builder
 	status  int
 	maxSize int
+	tooBig  bool
 }
 
 func (rw *responseInterceptor) WriteHeader(status int) {
-	if rw.status == 0 {
+	// 1xx responses are not the answer, and are not sealed.
+	if rw.status == 0 && status >= 200 {
 		rw.status = status
 	}
 }
 
 func (rw *responseInterceptor) Write(b []byte) (int, error) {
-	if rw.body.Len()+len(b) > rw.maxSize {
+	rw.WriteHeader(http.StatusOK)
+	if rw.tooBig || rw.body.Len()+len(b) > rw.maxSize {
+		rw.tooBig = true
 		return 0, fmt.Errorf("response body exceeds MaxResponseBodySize (%d bytes)", rw.maxSize)
 	}
 	return rw.body.Write(b)
 }
 
-// Flush implements http.Flusher.
-func (rw *responseInterceptor) Flush() {
-	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// Hijack implements http.Hijacker.
-func (rw *responseInterceptor) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := rw.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, fmt.Errorf("http.Hijacker not implemented")
-}
-
 // UnmarshalCaddyfile sets up the module from Caddyfile.
 func (h *OpenHttpa) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next() // directive name
+	for d.NextBlock(0) {
+		if d.Val() != "strict_attestation" {
+			return d.Errf("unknown openhttpa option %q", d.Val())
+		}
+		var value string
+		if !d.Args(&value) {
+			return d.ArgErr()
+		}
+		strict, err := strconv.ParseBool(value)
+		if err != nil {
+			return d.Errf("strict_attestation: %v", err)
+		}
+		h.StrictAttestation = strict
+	}
 	return nil
 }
 
@@ -188,6 +207,4 @@ var (
 	_ caddy.Provisioner           = (*OpenHttpa)(nil)
 	_ caddyhttp.MiddlewareHandler = (*OpenHttpa)(nil)
 	_ caddyfile.Unmarshaler       = (*OpenHttpa)(nil)
-	_ http.Flusher                = (*responseInterceptor)(nil)
-	_ http.Hijacker               = (*responseInterceptor)(nil)
 )

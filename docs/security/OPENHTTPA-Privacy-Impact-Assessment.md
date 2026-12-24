@@ -33,7 +33,7 @@ The `Attest-Provenance` header reveals the sequence of agents that have handled 
 | Risk ID  | Threat Actor     | Impact                                    | Likelihood | Mitigation Strategy                      |
 | -------- | ---------------- | ----------------------------------------- | ---------- | ---------------------------------------- |
 | **P-01** | Malicious Server | Long-term tracking of TEE instance        | High       | Use Privacy-Preserving Attestation (DAA) |
-| **P-02** | Network Observer | Identification of agent mesh topology     | Medium     | Encrypt Provenance within the session    |
+| **P-02** | Network Observer | Identification of agent mesh topology     | Medium     | Send ephemeral ids, no names (4.2)       |
 | **P-03** | Service Provider | Linking disparate user accounts via HW ID | High       | Strict Data Minimization Policies        |
 
 ## 4. Technical Mitigations and Best Practices
@@ -46,9 +46,9 @@ Implementations SHOULD prefer attestation schemes that utilize **Direct Anonymou
 
 The `Attest-Provenance` header MUST only contain the minimal information required for security auditing. Identifiers for intermediate agents SHOULD be ephemeral or localized to the specific agent mesh.
 
-### 4.3 Provenance Encryption
+### 4.3 Headers Are Not Encrypted
 
-`OpenHTTPA` ensures that all sensitive headers, including `Attest-Provenance`, are encrypted within the established AtHS session, protecting them from passive network observers.
+`OpenHTTPA` encrypts message bodies, not headers. `Attest-Provenance` is visible wherever TLS ends, for example at a CDN or load balancer. The mesh client therefore strips names, endpoints and quotes and uses ephemeral ids. Leave the header out if the public keys and capabilities of the agents are sensitive as well.
 
 ### 4.4 Handshake Metadata
 

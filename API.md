@@ -73,7 +73,27 @@ The request body is encrypted using AES-256-GCM (or negotiated AEAD) using the d
 
   The `len:QUERY` field is mandatory; if no query string is present, a 0-length prefix is used. Sorting of `Attest-*` headers (excluding `Attest-Ticket` and `Attest-Binder`) ensures a deterministic transcript across heterogeneous proxies (Nginx/Caddy).
 
-- **Response**: Encrypted responses are returned as a JSON object: `{"ciphertext": "hex_encoded_data"}` or as raw binary in supported transports.
+- **Ticket**: Every trusted request carries `Attest-Ticket`, including streamed requests and WebSocket upgrades. Its counter is the **request number**, which a server accepts once per session. A server MUST check the ticket MAC before it acts on the request. The session id alone proves nothing.
+
+- **Request**: `{"ciphertext": "<hex>"}`, sealed with the request number as AEAD counter and `"openhttpa:" ‖ base_id` as AAD.
+
+- **Response**: `{"nonce": <server counter>, "ciphertext": "<hex>"}`. Its AAD is `"openhttpa:" ‖ base_id ‖ BE_u64(request number)`, so a response only opens as the answer to its own request ([ADR-008](docs/adr/ADR-008-bound-responses-and-streams.md)).
+
+#### Streams
+
+A body of type `application/x-openhttpa-stream`, in either direction, is a sequence of frames:
+
+```
+last (1 bit) ‖ length (31 bits) ‖ BE_u64(counter) ‖ ciphertext (length bytes)
+```
+
+The AAD of a frame is the response AAD ‖ `chain` ‖ `last` (one byte, 0 or 1). `chain` is 48 zero bytes for the first frame, then `SHA-384(chain ‖ ciphertext)`. A stream ends with a frame that has `last` set. A receiver MUST report an error if the stream stops before that frame or continues after it.
+
+#### WebSockets
+
+The upgrade is a trusted request with `Attest-Base-ID` and `Attest-Ticket`. Browsers can't set headers on a WebSocket, so they offer the subprotocols `openhttpa` and `openhttpa.ticket.<base_id>.<ticket in base64url without padding>`, and the server selects `openhttpa`.
+
+Each connection has its own keys, from `HKDF-SHA384(salt = BE_u64(request number), ikm = master_secret)`. Frame counters start at 1 and are consecutive in each direction. A receiver closes the connection when one is missing or repeated. The WebSocket close itself is not authenticated.
 
 ### Phase 5: Session Resumption
 
@@ -230,14 +250,14 @@ All `OpenHTTPA` headers follow **RFC 8941** (Structured Field Values for HTTP).
 | `Attest-Cipher-Suites` | List                | Negotiated cipher suites.                                                                  |
 | `Attest-Quotes`        | List of Inner Lists | One or more TEE quotes, encoded as `(type_token bytes_sequence)`.                          |
 | `Attest-Ticket`        | Byte Sequence       | Binary trailer: `BE_u64(counter)` ‖ `HMAC_SHA384(AHL)`.                                    |
-| `Attest-Binder`        | Byte Sequence       | Binary trailer: `BE_u64(req_counter)` ‖ `HMAC_SHA384(resp_AHL)`.                           |
-| `Attest-Provenance`    | List                | JSON-encoded list of `AgentMetadata` for multi-hop tracking.                               |
+| `Attest-Binder`        | Byte Sequence       | Reserved and not sent. The response AAD binds a response to its request.                   |
+| `Attest-Provenance`    | Byte Sequence       | JSON-encoded list of `AgentMetadata`. The sender's claim, not verified.                    |
 | `Attest-EAT`           | Byte Sequence       | CBOR-encoded Entity Attestation Token (RFC 9334).                                          |
 | `Attest-Policies`      | Dictionary          | Policy flags: `namespace="mcp"`, `debug=?0`, `keyword-intent="execute"`, `sig-binding=?1`. |
 
-### Attested Provenance (P-01)
+### Provenance (P-01)
 
-Multi-hop agent communication uses the `Attest-Provenance` header to maintain a cryptographic chain of custody. Each agent appends its `AgentMetadata` to the list before delegating to the next hop.
+An agent that delegates a task can add its `AgentMetadata` to the `Attest-Provenance` header, for tracing. The entries are **not signed or verified**: in a trusted request the ticket MAC proves that the direct peer sent the list, not that it is true. Never use it for authorization. Header values are not encrypted by `OpenHTTPA`, so the list is visible wherever TLS ends.
 
 ```json
 [
@@ -265,7 +285,7 @@ Multi-hop agent communication uses the `Attest-Provenance` header to maintain a 
 1. **Zeroize Secrets**: All implementations MUST zeroize key material in memory after use.
 2. **Replay Protection**: Servers MUST implement a sliding window or monotonic counter replay guard.
 3. **Semantic Binding**: The AHL MUST bind the HTTP method, URI path, and **query string** to prevent request re-routing and parameter manipulation attacks.
-4. **AAD Binding**: AEAD AAD MUST include the `Attest-Base-ID` to prevent session-mixup attacks.
+4. **AAD Binding**: AEAD AAD MUST include the `Attest-Base-ID` to prevent session-mixup attacks, and for responses and streams also the request number.
 5. **Canonical Transcript**: Handshake transcripts MUST use length-prefixed binary fields to ensure consistent cross-platform hashing. Transcripts MUST bind the full **48-byte** preflight challenge to ensure high entropy and transcript integrity.
 6. **EAT Alignment**: Attestation verification MUST validate EAT-standard claims (RFC 9334) and platform extensions:
    - `ueid`: Unique Entity ID (Hardware-bound).
@@ -323,29 +343,15 @@ To prevent "Hardware Splitting" and "Cross-Role Reuse" attacks (T-10), the proto
 
 Verification succeeds ONLY if all provided quotes are valid, all quotes are bound to the identical transcript hash, and all prefixes match the expected role.
 
-## 7. Attested Agent Mesh (AAM) & Transitive Trust (A-01)
+## 7. Attested Agent Mesh (AAM)
 
-AAM extends `OpenHTTPA` to a graph of agents where trust is transitive across hardware-verified hops.
+AAM connects agents with one mutually attested `OpenHTTPA` session per hop.
 
-### Transitive Trust Property
+### Trust Is Per Hop
 
-AAM ensures that if Agent A trusts Agent B (via `OpenHTTPA`) and Agent B trusts Agent C (via `OpenHTTPA`), Agent A can verify the provenance of Agent C's contributions to a shared task.
+Each agent verifies the peers it talks to directly. If Agent A uses Agent B, and B uses Agent C, then A knows what software B runs, and that software decides whether C is acceptable. A gets no proof about C. If A needs one, it has to attest C itself.
 
-### Intent Binding via AHL
-
-In multi-hop delegation, the **AHL (Attest Header List)** mechanism is used to bind the "Intent" of the original user to the final execution.
-
-1. User A sends a signed request for `POST /tools/execute { "tool": "search" }`.
-2. Agent B (Coordinator) delegates this to Agent C (Specialist).
-3. Agent B MUST include User A's original `Attest-Ticket` (MAC of User A's AHL) in its delegation to Agent C.
-4. Agent C verifies that the delegated tool call matches the semantic intent bound in User A's original AHL.
-
-This prevents Agent B from using its attested session with Agent C to execute unauthorized tools on behalf of User A.
-
-### Provenance Chain Data Structure
-
-The `Attest-Provenance` header maintains an immutable log of the delegation path. Each node appends an entry:
-`ProvEntry = { NodeID, Capability, TranscriptHash, Signature(NodeSecret, TranscriptHash ‖ PrevEntryHash) }`
+The same holds for intent: C sees a request from B. An `Attest-Ticket` can only be checked by the server of its own session, so forwarding A's ticket to C proves nothing.
 
 ## 8. Configurable Policy Engine (P-02)
 

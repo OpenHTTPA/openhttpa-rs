@@ -92,22 +92,18 @@ test.describe('Backend API', () => {
 
   // ── /api/result ────────────────────────────────────────────────────────────
 
-  test('GET /api/result returns encrypted result wrapper', async ({ request }) => {
-    // 1. Handshake to get a session
+  test('GET /api/result refuses a request without an Attest-Ticket', async ({ request }) => {
     const hres = await request.post('/api/attest', {
-      data: { client_random: randHex(32), ecdhe_public: randHex(32), mlkem_public: MOCK_MLKEM_PK },
+      data: {
+        client_random: randHex(32),
+        client_challenge: randHex(48),
+        ecdhe_public: randHex(32),
+        mlkem_public: MOCK_MLKEM_PK,
+      },
     });
     const { base_id } = await hres.json();
-
-    // 2. GET result with session header
-    const res = await request.get('/api/result', {
-      headers: { 'Attest-Base-ID': base_id },
-    });
-    expect(res.ok()).toBeTruthy();
-
-    const body = await res.json();
-    expect(typeof body.ciphertext).toBe('string');
-    expect(body.ciphertext.length).toBeGreaterThan(0);
+    const res = await request.get('/api/result', { headers: { 'Attest-Base-ID': base_id } });
+    expect(res.status()).toBe(401);
   });
 
   // ── /api/attest ────────────────────────────────────────────────────────────
@@ -121,9 +117,17 @@ test.describe('Backend API', () => {
     const res = await request.post('/api/attest', {
       data: {
         client_random: randHex(16), // only 16 bytes — should be 32
+        client_challenge: randHex(48),
         ecdhe_public: randHex(32),
         mlkem_public: MOCK_MLKEM_PK,
       },
+    });
+    expect([400, 422]).toContain(res.status());
+  });
+
+  test('POST /api/attest rejects a missing client_challenge', async ({ request }) => {
+    const res = await request.post('/api/attest', {
+      data: { client_random: randHex(32), ecdhe_public: randHex(32), mlkem_public: MOCK_MLKEM_PK },
     });
     expect([400, 422]).toContain(res.status());
   });
@@ -132,6 +136,7 @@ test.describe('Backend API', () => {
     const res = await request.post('/api/attest', {
       data: {
         client_random: randHex(32),
+        client_challenge: randHex(48),
         ecdhe_public: randHex(32),
         mlkem_public: randHex(100), // wrong size
       },
@@ -145,6 +150,7 @@ test.describe('Backend API', () => {
     const res = await request.post('/api/attest', {
       data: {
         client_random: randHex(32),
+        client_challenge: randHex(48),
         ecdhe_public: randHex(32),
         mlkem_public: MOCK_MLKEM_PK,
       },

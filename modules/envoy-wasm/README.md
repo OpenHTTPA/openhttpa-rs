@@ -1,6 +1,8 @@
 # OpenHTTPA Envoy WASM Filter
 
-This proxy-wasm module allows Envoy (or any proxy-wasm compatible proxy like Istio/Linkerd) to inspect and handle OpenHTTPA Attestation Handshake requests at the edge.
+This proxy-wasm module allows Envoy (or any proxy-wasm compatible proxy like Istio/Linkerd) to recognize OpenHTTPA requests at the edge.
+
+The filter sets `X-OpenHTTPA-Proxied: true` on requests that carry `Attest-Versions`. It is a routing hint: the filter holds no session keys and verifies nothing. Handshakes, tickets and bodies are checked by the attested server behind Envoy.
 
 ## Build Instructions
 

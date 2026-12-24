@@ -13,82 +13,29 @@ function randHex(byteLen: number): string {
 const MOCK_MLKEM_PK = '00'.repeat(1184);
 
 test.describe('HTTPA/3 0-RTT Resumption', () => {
-  test('Full 0-RTT Handshake + Resumption Flow', async ({ request }) => {
-    console.log('--- Step 1: Initial Handshake ---');
+  // The full 0-RTT flow is covered by tests/integration/tests/rtt0_e2e.rs. Here:
+  // knowing a session ID, which is sent in the clear, gets an outsider nothing.
+  test('a session ID alone gets neither a resumption ticket nor data', async ({ request }) => {
     const hres = await request.post('/api/attest', {
       data: {
         client_random: randHex(32),
+        client_challenge: randHex(48),
         ecdhe_public: randHex(32),
         mlkem_public: MOCK_MLKEM_PK,
       },
     });
     expect(hres.ok()).toBeTruthy();
     const { base_id } = await hres.json();
-    console.log(`Initial Session established: ${base_id}`);
 
-    console.log('--- Step 2: Retrieve Resumption Ticket ---');
-    const tres = await request.post('/api/ticket', {
-      headers: { 'Attest-Base-ID': base_id },
+    const bare = await request.post('/api/ticket', { headers: { 'Attest-Base-ID': base_id } });
+    expect(bare.status()).toBe(401);
+
+    // nonce (u64) || mode 0 (1-RTT) || MAC (48)
+    const forged = Buffer.concat([Buffer.from('000000000000000100', 'hex'), Buffer.alloc(48)]);
+    const res = await request.get('/api/result', {
+      headers: { 'Attest-Base-ID': base_id, 'Attest-Ticket': forged.toString('base64') },
     });
-    expect(tres.ok()).toBeTruthy();
-
-    const rawBody = await tres.text();
-    console.log(`Raw ticket body: ${rawBody.substring(0, 100)}...`);
-
-    let ticket_hex: string;
-    try {
-      const parsed = JSON.parse(rawBody);
-      if (typeof parsed === 'object' && parsed !== null && 'ciphertext' in parsed) {
-        ticket_hex = (parsed as any).ciphertext;
-      } else if (typeof parsed === 'string') {
-        ticket_hex = parsed;
-      } else {
-        ticket_hex = rawBody; // Fallback to raw text
-      }
-    } catch (e) {
-      ticket_hex = rawBody; // Not JSON, assume raw text
-    }
-
-    // Final cleanup of quotes if they exist
-    if (ticket_hex.startsWith('"') && ticket_hex.endsWith('"')) {
-      ticket_hex = ticket_hex.substring(1, ticket_hex.length - 1);
-    }
-
-    expect(typeof ticket_hex).toBe('string');
-    expect(ticket_hex.length).toBeGreaterThan(64);
-    console.log(`Ticket retrieved (hex length: ${ticket_hex.length})`);
-
-    console.log('--- Step 3: 0-RTT Resumption Flight ---');
-    const resume = (extra: Record<string, string>) =>
-      request.get('/api/result', {
-        headers: {
-          'Attest-Ticket-Resumption': ticket_hex,
-          'Attest-Base-ID': base_id,
-          ...extra,
-        },
-      });
-
-    // ADR-006: each flight derives fresh keys from a 16-byte salt carried in
-    // Attest-Ticket. Without one the server must refuse.
-    expect((await resume({})).status()).toBe(401);
-
-    // nonce (u64) || mode 1 (0-RTT) || salt (16) || MAC (48). /api/result does
-    // not check the MAC, so a placeholder is enough here; rtt0_e2e.rs covers
-    // the authenticated flow.
-    const attestTicket = Buffer.concat([
-      Buffer.from('000000000000000101', 'hex'),
-      Buffer.from(randHex(16), 'hex'),
-      Buffer.alloc(48),
-    ]).toString('base64');
-    const rres = await resume({ 'Attest-Ticket': attestTicket });
-
-    expect(rres.status()).toBe(200);
-    const body = await rres.json();
-    expect(body.ciphertext).toBeDefined();
-    console.log('✓ 0-RTT Resumption successful: Server accepted ticket and restored session.');
-
-    // A ticket is single use: the same flight again is 425 Too Early.
-    expect((await resume({ 'Attest-Ticket': attestTicket })).status()).toBe(425);
+    expect(res.status()).toBe(401);
   });
 
   test('0-RTT Resumption REJECTS invalid ticket', async ({ request }) => {

@@ -329,7 +329,8 @@ pub async fn aths_handler(
 
         let input = serde_json::json!({
             "claims": claims_json,
-            "provenance": prov_json,
+            // The client wrote this and nothing verifies it.
+            "unverified_provenance": prov_json,
             "tcb_status": tcb_status,
             "pqc_bound": pqc_bound,
             "cipher_suite": suite.to_string(),

@@ -196,7 +196,7 @@ Extended version of `trusted_request` that accepts additional request headers (e
 3. Constructs AAD: `b"openhttpa:" ‖ base_id_string_bytes`.
 4. Seals `body` with the session's `client_write_key` and a monotonic nonce (TLS 1.3 §5.3 IV-XOR construction).
 5. Sends the request with `Content-Type: application/json` and body `{"ciphertext": "<hex>"}`.
-6. Collects the response body (up to 100 MB) and decrypts with `server_write_key`.
+6. Collects the response body (up to 100 MB) and decrypts it with `server_write_key`. Only the response to this request opens.
 7. Returns decrypted plaintext.
 
 ---
@@ -214,9 +214,10 @@ pub async fn trusted_request_streaming(
 ) -> Result<openhttpa_transport::connection::TransportBody, ClientError>
 ```
 
-Sends a trusted request with a streaming encrypted body and returns a streaming decrypted response. Implements binary framing: `[Length (4 B)] ‖ [Counter (8 B)] ‖ [Ciphertext]`.
+Sends a trusted request with a streaming encrypted body and returns a streaming decrypted response. Implements the framing of [ADR-008](../../docs/adr/ADR-008-bound-responses-and-streams.md): `[Last bit + length (4 B)] ‖ [Counter (8 B)] ‖ [Ciphertext]`.
 
-- Each request chunk is encrypted with a unique random nonce; the cumulative SHA-384 hash of all previous ciphertext frames is mixed into the AAD to provide chain authentication.
+- Sends an `Attest-Ticket` like every trusted request. The AAD of each frame contains the request number, the SHA-384 chain of the previous frames and whether it is the last one.
+- The returned stream ends with an error if the response was cut off.
 - Response is decrypted chunk-by-chunk using the same binary framing protocol.
 - Uses `Content-Type: application/x-openhttpa-stream`.
 

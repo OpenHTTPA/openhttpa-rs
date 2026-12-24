@@ -31,9 +31,12 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 axum = { workspace = true }
 hyper = { workspace = true, features = ["full"] }
+futures = { workspace = true }
+http = { workspace = true }
 http-body-util = "0.1"
 bytes = { workspace = true }
 base64ct = { workspace = true }
+tokio-tungstenite = "0.29"
 openhttpa-headers = { path = "../../crates/openhttpa-headers" }
 serde_json = "1.0"
 hex = "0.4"

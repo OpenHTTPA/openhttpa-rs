@@ -431,7 +431,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<Body>) -> Self::Future {
+    fn call(&mut self, mut req: Request<Body>) -> Self::Future {
         use openhttpa_core::session::AttestSession;
         use openhttpa_headers::HDR_ATTEST_TICKET_RESUMPTION;
 
@@ -487,25 +487,7 @@ where
                     return Ok(resp);
                 };
 
-                // SEC-02: every ticket is single-use. Key the distributed guard
-                // on the session and a digest of the sealed ticket itself
-                // (tickets carry a random AEAD nonce, so each is distinct);
-                // snapshot counters are not unique once a resumed session,
-                // whose counters restart (ADR-006), issues tickets of its own.
-                let nonce = {
-                    let digest = <sha2::Sha256 as sha2::Digest>::digest(&ticket_raw);
-                    u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 is 32 bytes"))
-                };
-                let atb_id_str = durable_state.id.to_string();
-
-                // SEC-03: Use the atomic check_and_accept to avoid
-                // the TOCTOU window between a separate check + accept.
-                if guard.check_and_accept(&atb_id_str, nonce).await.is_err() {
-                    tracing::warn!(base_id = %atb_id_str, nonce = nonce, "Blocked replayed 0-RTT ticket");
-                    let mut resp = Response::new(Body::empty());
-                    *resp.status_mut() = http::StatusCode::TOO_EARLY;
-                    return Ok(resp);
-                }
+                let parent = durable_state.id.to_string();
 
                 // SA-05 / ADR-006: fresh 0-RTT keys, counters restart at 1.
                 if let Err(e) = durable_state.begin_rtt0(&rtt0_salt) {
@@ -514,8 +496,36 @@ where
                     *resp.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
                     return Ok(resp);
                 }
-
                 let session = AttestSession::from_durable(&durable_state);
+
+                // Tickets travel in the clear. Only someone who holds the
+                // session may use one up, so check the request's MAC first.
+                let (mut parts, body) = req.into_parts();
+                if let Err(refusal) = crate::extractors::verify_ticket_once(&mut parts, &session) {
+                    tracing::warn!(base_id = %parent, "Rejected unauthenticated 0-RTT flight");
+                    return Ok(refusal);
+                }
+                req = Request::from_parts(parts, body);
+
+                // SEC-02: every ticket is single-use. Key the distributed guard
+                // on the session and a digest of the sealed ticket itself
+                // (tickets carry a random salt, so each is distinct);
+                // snapshot counters are not unique once a resumed session,
+                // whose counters restart (ADR-006), issues tickets of its own.
+                let nonce = {
+                    let digest = <sha2::Sha256 as sha2::Digest>::digest(&ticket_raw);
+                    u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 is 32 bytes"))
+                };
+
+                // SEC-03: Use the atomic check_and_accept to avoid
+                // the TOCTOU window between a separate check + accept.
+                if guard.check_and_accept(&parent, nonce).await.is_err() {
+                    tracing::warn!(base_id = %parent, nonce = nonce, "Blocked replayed 0-RTT ticket");
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = http::StatusCode::TOO_EARLY;
+                    return Ok(resp);
+                }
+
                 if let Err(e) = registry.insert(session.clone()) {
                     tracing::error!(error = %e, "Failed to insert resumed session");
                 } else {

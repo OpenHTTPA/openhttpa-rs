@@ -11,19 +11,21 @@ use serde::de::DeserializeOwned;
 use std::str::FromStr;
 use tracing::{debug, error};
 
-use openhttpa_core::session::AttestSession;
-use openhttpa_crypto::aead::{AeadAlgorithm, AeadNonce, BoundAeadKey};
-use openhttpa_headers::HDR_ATTEST_BASE_ID;
+use openhttpa_core::session::{AttestSession, SessionError, Side, StreamOpener, StreamSealer};
+use openhttpa_headers::{HDR_ATTEST_BASE_ID, record::STREAM_CONTENT_TYPE};
 use openhttpa_proto::AtbId;
-use sha2::Digest;
 
 use crate::atb_registry::AtbRegistry;
 
-/// Extractor that retrieves the current `OpenHTTPA` session from the request.
+/// The session of a trusted request whose `Attest-Ticket` has been verified.
+///
+/// Extracting it checks the ticket MAC over the method, path, query, authority
+/// and headers, and uses up the request number, so a request is never accepted
+/// twice. Responses sealed with it only open as the answer to this request.
 #[derive(Debug, Clone)]
 pub struct OpenHttpaSession {
     pub session: AttestSession,
-    pub aad: Vec<u8>,
+    request: u64,
 }
 
 impl OpenHttpaSession {
@@ -67,44 +69,21 @@ impl OpenHttpaSession {
                 .into_response()
         })?;
 
-        let id_str = self.session.state().id.to_string();
-        let res = self.session.with_keys_for_trs(|keys, counter: u64| {
-            let mut nonce_bytes = [0u8; 12];
-            nonce_bytes.copy_from_slice(&keys.server_write_iv);
-            let count_bytes = counter.to_be_bytes();
-            for (i, b) in count_bytes.iter().enumerate() {
-                nonce_bytes[4 + i] ^= b;
-            }
-            let aead_nonce = AeadNonce::from_slice(&nonce_bytes).expect("nonce is 12 bytes");
-
-            let mut data = plaintext;
-            let key = openhttpa_crypto::aead::AeadKey::new(
-                AeadAlgorithm::Aes256Gcm,
-                &keys.server_write_key,
-            )
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Key setup failed").into_response())?;
-
-            key.seal_in_place(&aead_nonce, &self.aad, &mut data)
-                .map_err(|_| {
-                    (StatusCode::INTERNAL_SERVER_ERROR, "Encryption failed").into_response()
-                })?;
-
-            let mut res =
-                Json(serde_json::json!({ "ciphertext": hex::encode(data) })).into_response();
-            res.headers_mut().insert(
-                &*HDR_ATTEST_BASE_ID,
-                http::HeaderValue::from_str(&id_str).expect("AtbId is a valid header value"),
-            );
-            Ok::<Response, Response>(res)
-        });
-
-        match res {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(resp)) => Err(resp),
-            Err(e) => Err::<Response, Response>(
-                (StatusCode::UNAUTHORIZED, format!("{e}")).into_response(),
-            ),
-        }
+        let (counter, ciphertext) = self
+            .session
+            .seal_response(self.request, &plaintext)
+            .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()).into_response())?;
+        let mut res = Json(serde_json::json!({
+            "nonce": counter,
+            "ciphertext": hex::encode(ciphertext),
+        }))
+        .into_response();
+        res.headers_mut().insert(
+            &*HDR_ATTEST_BASE_ID,
+            http::HeaderValue::from_str(&self.id().to_string())
+                .expect("AtbId is a valid header value"),
+        );
+        Ok(res)
     }
 
     /// Seal a stream of serialisable values into an encrypted response stream.
@@ -115,71 +94,86 @@ impl OpenHttpaSession {
         T: serde::Serialize + Send + 'static,
     {
         use futures::StreamExt;
-        let session = self.session;
-        let aad = self.aad;
-        let mut cumulative_hash = [0u8; 48];
-
-        let encrypted_stream = stream.map(move |item| {
-            let value = match item {
-                Ok(v) => v,
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
-            };
-
+        let chunks = stream.map(|item| {
             let plaintext =
-                serde_json::to_vec(&value).map_err(|e| std::io::Error::other(e.to_string()))?;
-
-            let res = session.with_keys_for_trs(|keys, counter| {
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes.copy_from_slice(&keys.server_write_iv);
-                let count_bytes = counter.to_be_bytes();
-                for (i, b) in count_bytes.iter().enumerate() {
-                    nonce_bytes[4 + i] ^= b;
-                }
-                let aead_nonce = AeadNonce::from_slice(&nonce_bytes).expect("nonce is 12 bytes");
-
-                let mut chunk_aad = aad.clone();
-                chunk_aad.extend_from_slice(&cumulative_hash);
-
-                let key = openhttpa_crypto::aead::AeadKey::new(
-                    AeadAlgorithm::Aes256Gcm,
-                    &keys.server_write_key,
-                )
-                .map_err(|_| LlmError::Transport("Key setup failed".to_owned()))?;
-
-                let mut data = plaintext;
-                key.seal_in_place(&aead_nonce, &chunk_aad, &mut data)
-                    .map_err(|_| LlmError::Transport("Encryption failed".to_owned()))?;
-
-                // Update cumulative hash
-                let mut hasher = sha2::Sha384::new();
-                hasher.update(cumulative_hash);
-                hasher.update(&data);
-                cumulative_hash = hasher.finalize().into();
-
-                // Framing: [Len (4b)] || [Counter (8b)] || [Ciphertext]
-                let mut frame = Vec::with_capacity(4 + 8 + data.len());
-                frame.extend_from_slice(
-                    &u32::try_from(data.len())
-                        .expect("frame too large")
-                        .to_be_bytes(),
-                );
-                frame.extend_from_slice(&counter.to_be_bytes());
-                frame.extend_from_slice(&data);
-
-                Ok::<Vec<u8>, LlmError>(frame)
-            });
-
-            match res {
-                Ok(Ok(v)) => Ok(bytes::Bytes::from(v)),
-                _ => Err(std::io::Error::other("Seal fail")),
-            }
+                serde_json::to_vec(&item?).map_err(|e| LlmError::Transport(e.to_string()))?;
+            Ok::<_, LlmError>(bytes::Bytes::from(plaintext))
         });
+        let sealed = StreamSealer::new(self.session, Side::Server, self.request).seal_all(chunks);
 
         Response::builder()
-            .header(http::header::CONTENT_TYPE, "application/x-openhttpa-stream")
-            .body(axum::body::Body::from_stream(encrypted_stream))
+            .header(http::header::CONTENT_TYPE, STREAM_CONTENT_TYPE)
+            .body(axum::body::Body::from_stream(sealed))
             .expect("valid response builder")
     }
+}
+
+/// Marks a request whose ticket was verified, so that a handler can use several
+/// of the extractors below.
+#[derive(Clone)]
+struct VerifiedTicket {
+    base_id: AtbId,
+    request: u64,
+}
+
+/// [`verify_ticket`], unless it already ran for this request.
+#[allow(clippy::result_large_err)]
+pub(crate) fn verify_ticket_once(
+    parts: &mut Parts,
+    session: &AttestSession,
+) -> Result<u64, Response> {
+    let base_id = session.id();
+    if let Some(v) = parts.extensions.get::<VerifiedTicket>()
+        && v.base_id == base_id
+    {
+        return Ok(v.request);
+    }
+    let request = verify_ticket(parts, session)?;
+    parts.extensions.insert(VerifiedTicket { base_id, request });
+    Ok(request)
+}
+
+/// Check the `Attest-Ticket` MAC and use up the request number.
+#[allow(clippy::result_large_err)]
+pub(crate) fn verify_ticket(parts: &Parts, session: &AttestSession) -> Result<u64, Response> {
+    // Use the original URI if this request was nested (e.g. under /api), so
+    // that the path matches what the client sent.
+    let uri = parts
+        .extensions
+        .get::<OriginalUri>()
+        .map_or(&parts.uri, |u| &u.0);
+
+    // RFC 7230 §5.4: for HTTP/1.1 origin-form requests the URI has no authority
+    // component; fall back to the mandatory Host header.
+    let host = parts.headers.get(http::header::HOST);
+    let authority = uri
+        .authority()
+        .map(http::uri::Authority::as_str)
+        .or_else(|| host.and_then(|v| v.to_str().ok()))
+        .unwrap_or("");
+
+    session
+        .accept_ticket(
+            parts.method.as_str(),
+            uri.path(),
+            uri.query(),
+            authority,
+            &parts.headers,
+        )
+        .map_err(|e| {
+            error!(
+                base_id = %session.id(),
+                method = %parts.method,
+                path = uri.path(),
+                error = %e,
+                "Trusted request refused"
+            );
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        })
 }
 
 impl<S> FromRequestParts<S> for OpenHttpaSession
@@ -212,13 +206,12 @@ where
 
         debug!(base_id = %base_id, "Session matched");
 
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id_str.as_bytes());
-        debug!(base_id = %base_id_str, "Hardened AAD constructed");
-        Ok(Self { session, aad })
+        let request = verify_ticket_once(parts, &session)?;
+        Ok(Self { session, request })
     }
 }
 
+/// The decrypted JSON body of a trusted request.
 pub struct EncryptedJson<T>(pub T);
 
 #[derive(serde::Deserialize)]
@@ -234,174 +227,30 @@ where
 {
     type Rejection = Response;
 
-    #[allow(clippy::too_many_lines)]
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         let (mut parts, body) = req.into_parts();
         let session =
             <OpenHttpaSession as FromRequestParts<S>>::from_request_parts(&mut parts, state)
                 .await?;
 
-        let decoded = openhttpa_headers::decode_attest_ticket(&parts.headers).map_err(|e| {
-            let status = if matches!(e, openhttpa_headers::TrailerError::Missing { .. }) {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            error!(error = %e, "Failed to decode binary Attest-Ticket");
-            (status, "Invalid Attest-Ticket format").into_response()
-        })?;
-        let (nonce_val, mac_val) = (decoded.nonce, decoded.mac);
-
         let Json(body_data): Json<CiphertextBody> =
-            Json::from_request(Request::from_parts(parts.clone(), body), state)
+            Json::from_request(Request::from_parts(parts, body), state)
                 .await
                 .map_err(IntoResponse::into_response)?;
-
-        let mut ciphertext = hex::decode(&body_data.ciphertext)
+        let ciphertext = hex::decode(&body_data.ciphertext)
             .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid ciphertext hex").into_response())?;
 
-        let session_id = session.id();
-
-        // Perform decryption and MAC verification.
-        let plaintext_res = session.session.with_keys_for_trr(
-            nonce_val,
-            |keys, _counter: u64| -> Result<Vec<u8>, Box<Response>> {
-                // 1. Verify Attest-Ticket MAC (HMAC-SHA-384 of AHL).
-                use hmac::{Hmac, KeyInit, Mac};
-                use sha2::Sha384;
-                type HmacSha384 = Hmac<Sha384>;
-
-                let mut hmac = HmacSha384::new_from_slice(&keys.client_mac_key).map_err(|_| {
-                    Box::new(
-                        (StatusCode::INTERNAL_SERVER_ERROR, "HMAC init failed").into_response(),
-                    )
-                })?;
-                // Bind nonce and AHL to prevent replay and semantic re-routing (H-01/M-01).
-                hmac.update(&nonce_val.to_be_bytes());
-
-                // Use the original URI path if this request was nested (e.g. under /api)
-                // to ensure the AHL binding matches what the client sent.
-                let original_uri = parts.extensions.get::<OriginalUri>();
-                let has_original = original_uri.is_some();
-                let path = original_uri.map_or_else(|| parts.uri.path(), |uri| uri.0.path());
-
-                debug!(
-                    path = %path,
-                    has_original = has_original,
-                    raw_path = %parts.uri.path(),
-                    nonce = nonce_val,
-                    "AHL canonicalization path selected"
-                );
-
-                // RFC 7230 §5.4: for HTTP/1.1 origin-form requests the URI has
-                // no authority component; fall back to the mandatory Host header.
-                // For HTTP/2 the :authority pseudo-header populates parts.uri.
-                let host_hdr;
-                let authority = if let Some(a) = parts.uri.authority() {
-                    a.as_str()
-                } else {
-                    host_hdr = parts
-                        .headers
-                        .get(http::header::HOST)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    host_hdr.as_str()
+        let plaintext = session
+            .session
+            .open_request(session.request, ciphertext)
+            .map_err(|e| {
+                error!(error = %e, "Decryption failed");
+                let status = match e {
+                    SessionError::Aead => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::UNAUTHORIZED,
                 };
-
-                // SEC-04: Reject requests with no resolvable authority — an
-                // empty authority means the AHL MAC provides zero binding
-                // against re-routing attacks.  RFC 7230 §5.4 mandates the
-                // Host header in HTTP/1.1.
-                if authority.is_empty() {
-                    return Err(Box::new(
-                        (
-                            StatusCode::BAD_REQUEST,
-                            "Missing Host / authority header — required for AHL integrity",
-                        )
-                            .into_response(),
-                    ));
-                }
-
-                // SEC-01: also pass the query string so that parameter
-                // manipulation is detected by the MAC.
-                let query = original_uri.map_or_else(|| parts.uri.query(), |u| u.0.query());
-
-                openhttpa_headers::update_ahl(
-                    parts.method.as_str(),
-                    path,
-                    query,
-                    authority,
-                    &parts.headers,
-                    |chunk| {
-                        hmac.update(chunk);
-                    },
-                )
-                .map_err(|e| {
-                    Box::new((StatusCode::BAD_REQUEST, format!("AHL error: {e}")).into_response())
-                })?;
-
-                if hmac.verify_slice(&mac_val).is_err() {
-                    error!(
-                        base_id = %session_id,
-                        nonce = nonce_val,
-                        method = parts.method.as_str(),
-                        path = path,
-                        "Attest-Ticket MAC verification failed - AHL mismatch"
-                    );
-                    return Err(Box::new(
-                        (StatusCode::UNAUTHORIZED, "Invalid header MAC").into_response(),
-                    ));
-                }
-
-                // 2. Decrypt body.
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes.copy_from_slice(&keys.client_write_iv);
-
-                let count_bytes = nonce_val.to_be_bytes();
-                for (i, b) in count_bytes.iter().enumerate() {
-                    nonce_bytes[4 + i] ^= b;
-                }
-                let aead_nonce = AeadNonce::from_slice(&nonce_bytes).expect("nonce is 12 bytes");
-
-                let bound_key = BoundAeadKey::new(
-                    AeadAlgorithm::Aes256Gcm,
-                    &keys.client_write_key,
-                    keys.client_write_iv.clone().try_into().expect(
-                        "EXTRACTOR-IV-01: client_write_iv must be exactly 12 bytes; \
-                         HKDF-SHA384 always produces a 12-byte IV for this slot",
-                    ),
-                )
-                .map_err(|_| {
-                    Box::new(
-                        (StatusCode::INTERNAL_SERVER_ERROR, "Key setup failed").into_response(),
-                    )
-                })?;
-
-                let p = bound_key
-                    .open(&aead_nonce, &session.aad, &mut ciphertext)
-                    .map_err(|e| {
-                        error!(error = ?e, "Decryption failed");
-                        Box::new((StatusCode::BAD_REQUEST, "Decryption failed").into_response())
-                    })?;
-
-                Ok(p.to_vec())
-            },
-        );
-
-        let plaintext: Vec<u8> = match plaintext_res {
-            Ok(Ok(p)) => p,
-            Ok(Err(resp)) => return Err(*resp),
-            Err(e) => {
-                return Err::<Self, Response>(
-                    (
-                        StatusCode::UNAUTHORIZED,
-                        Json(serde_json::json!({ "error": e.to_string() })),
-                    )
-                        .into_response(),
-                );
-            }
-        };
+                (status, "Decryption failed").into_response()
+            })?;
 
         let value = serde_json::from_slice(&plaintext).map_err(|e| {
             (
@@ -415,6 +264,11 @@ where
     }
 }
 
+/// The decrypted body of a streamed trusted request.
+///
+/// It yields an error if the body is not authentic or stops before its
+/// authenticated end, so act on the whole body only once the stream has ended
+/// without one.
 pub struct EncryptedStream(pub futures::stream::BoxStream<'static, Result<bytes::Bytes, LlmError>>);
 
 impl<S> FromRequest<S> for EncryptedStream
@@ -424,154 +278,19 @@ where
 {
     type Rejection = Response;
 
-    #[allow(clippy::too_many_lines)]
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         use futures::StreamExt;
         let (mut parts, body) = req.into_parts();
         let session =
             <OpenHttpaSession as FromRequestParts<S>>::from_request_parts(&mut parts, state)
                 .await?;
-        let aad = session.aad;
-        let session_inner = session.session;
-
-        let reader = StreamFrameReader::new(body.into_data_stream());
-
-        let decrypted_stream = futures::stream::unfold(
-            (reader, session_inner, aad, [0u8; 48], false),
-            |(mut reader, session, aad, prev_hash, failed)| async move {
-                if failed {
-                    return None;
-                }
-                let frame = match reader.next_frame().await {
-                    Ok(Some(f)) => f,
-                    Ok(None) => return None,
-                    Err(e) => {
-                        return Some((
-                            Err(LlmError::Transport(e)),
-                            (reader, session, aad, prev_hash, true),
-                        ));
-                    }
-                };
-
-                let res = session.with_keys_for_trr(frame.counter, |keys, _counter| {
-                    let mut nonce_bytes = [0u8; 12];
-                    nonce_bytes.copy_from_slice(&keys.client_write_iv);
-                    let count_bytes = frame.counter.to_be_bytes();
-                    for (i, b) in count_bytes.iter().enumerate() {
-                        nonce_bytes[4 + i] ^= b;
-                    }
-                    let aead_nonce =
-                        AeadNonce::from_slice(&nonce_bytes).expect("nonce is 12 bytes");
-
-                    let mut chunk_aad = aad.clone();
-                    chunk_aad.extend_from_slice(&prev_hash);
-
-                    let key = openhttpa_crypto::aead::AeadKey::new(
-                        AeadAlgorithm::Aes256Gcm,
-                        &keys.client_write_key,
-                    )
-                    .map_err(|e| LlmError::Transport(e.to_string()))?;
-
-                    let mut ciphertext = frame.ciphertext;
-
-                    // Update hash BEFORE in-place decryption
-                    let mut hasher = sha2::Sha384::new();
-                    hasher.update(prev_hash);
-                    hasher.update(&ciphertext);
-                    let next_hash = hasher.finalize().into();
-
-                    let p = key
-                        .open_in_place(&aead_nonce, &chunk_aad, &mut ciphertext)
-                        .map_err(|e| LlmError::Transport(format!("Stream dec fail: {e:?}")))?;
-
-                    Ok::<(Vec<u8>, [u8; 48]), LlmError>((p.to_vec(), next_hash))
-                });
-
-                match res {
-                    Ok(Ok((p, next_h))) => Some((
-                        Ok(bytes::Bytes::from(p)),
-                        (reader, session, aad, next_h, false),
-                    )),
-                    Ok(Err(e)) => Some((Err(e), (reader, session, aad, prev_hash, true))),
-                    Err(e) => Some((
-                        Err(LlmError::Transport(e.to_string())),
-                        (reader, session, aad, prev_hash, true),
-                    )),
-                }
-            },
-        );
-
-        // Error type mapping: LlmError -> ???
-        // For simplicity, we just use a generic stream of Result<Bytes, Infallible> if needed,
-        // but here we just return the stream.
-        Ok(Self(decrypted_stream.boxed()))
-    }
-}
-
-// Reuse StreamFrameReader logic (should probably be moved to openhttpa-core)
-#[derive(Debug)]
-struct StreamFrame {
-    counter: u64,
-    ciphertext: Vec<u8>,
-}
-
-struct StreamFrameReader<S> {
-    stream: S,
-    buffer: bytes::BytesMut,
-}
-
-impl<S> StreamFrameReader<S>
-where
-    S: futures::Stream<Item = Result<bytes::Bytes, axum::Error>> + Unpin,
-{
-    fn new(stream: S) -> Self {
-        Self {
-            stream,
-            buffer: bytes::BytesMut::new(),
-        }
-    }
-
-    const ERR_INCOMPLETE_FRAME: &'static str = "Incomplete frame";
-
-    async fn next_frame(&mut self) -> Result<Option<StreamFrame>, String> {
-        use futures::StreamExt;
-        const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MB limit
-
-        loop {
-            if self.buffer.len() >= 4 {
-                let len = u32::from_be_bytes(self.buffer[..4].try_into().expect("slice is 4 bytes"))
-                    as usize;
-                if len > MAX_FRAME_SIZE {
-                    return Err(format!(
-                        "Frame size {len} exceeds maximum allowed ({MAX_FRAME_SIZE} bytes)"
-                    ));
-                }
-                if self.buffer.len() >= 4 + 8 + len {
-                    let _ = self.buffer.split_to(4);
-                    let counter = u64::from_be_bytes(
-                        self.buffer.split_to(8)[..8]
-                            .try_into()
-                            .expect("slice is 8 bytes"),
-                    );
-                    let ciphertext = self.buffer.split_to(len).to_vec();
-                    return Ok(Some(StreamFrame {
-                        counter,
-                        ciphertext,
-                    }));
-                }
-            }
-
-            match self.stream.next().await {
-                Some(Ok(chunk)) => self.buffer.extend_from_slice(&chunk),
-                Some(Err(e)) => return Err(e.to_string()),
-                None => {
-                    if self.buffer.is_empty() {
-                        return Ok(None);
-                    }
-                    return Err(Self::ERR_INCOMPLETE_FRAME.to_owned());
-                }
-            }
-        }
+        let opened = StreamOpener::new(session.session, Side::Server, session.request)
+            .open_all(body.into_data_stream());
+        Ok(Self(
+            opened
+                .map(|r| r.map_err(|e| LlmError::Transport(e.to_string())))
+                .boxed(),
+        ))
     }
 }
 
@@ -747,6 +466,31 @@ mod tests {
         }
     }
 
+    /// A ticket the client would send for `POST http://localhost/test`.
+    fn valid_ticket(registry: &AtbRegistry, id: &AtbId, authority: &str) -> String {
+        use hmac::{KeyInit, Mac};
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            &*HDR_ATTEST_BASE_ID,
+            http::HeaderValue::from_str(&id.to_string()).unwrap(),
+        );
+        let ahl = openhttpa_headers::canonicalize_ahl("POST", "/test", None, authority, &headers)
+            .unwrap();
+        let mac = registry
+            .get(id)
+            .unwrap()
+            .peek_keys(|k| {
+                let mut mac =
+                    hmac::Hmac::<sha2::Sha384>::new_from_slice(&k.client_mac_key).unwrap();
+                mac.update(&1u64.to_be_bytes());
+                mac.update(&ahl);
+                mac.finalize().into_bytes().to_vec()
+            })
+            .unwrap();
+        let ticket = openhttpa_headers::encode_attest_ticket(1, &mac, None);
+        ticket.to_str().unwrap().to_owned()
+    }
+
     #[tokio::test]
     async fn test_encrypted_json_bad_mac() {
         let (registry, id) = setup_registry();
@@ -776,7 +520,8 @@ mod tests {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// SEC-04: Requests without a Host header or URI authority must be rejected with 400.
+    /// SEC-04: Requests without a Host header or URI authority are refused, even if the MAC
+    /// covers the missing authority.
     #[tokio::test]
     async fn test_encrypted_json_missing_authority_rejected() {
         let (registry, id) = setup_registry();
@@ -785,23 +530,21 @@ mod tests {
                 "/test",
                 post(|_s: EncryptedJson<serde_json::Value>| async { "ok" }),
             )
-            .with_state(registry);
+            .with_state(registry.clone());
 
         let client = TestClient::new(app);
 
-        let dummy_mac: [u8; 48] = [0u8; 48];
-        let t_hv = openhttpa_headers::encode_attest_ticket(1, &dummy_mac, None);
+        let ticket = valid_ticket(&registry, &id, "");
         let body = serde_json::json!({ "ciphertext": "000000" }).to_string();
 
-        // No Host header — should be rejected with 400 Bad Request.
         let res = client
             .post("/test")
             .header(HDR_ATTEST_BASE_ID.as_str(), &id.to_string())
-            .header("Attest-Ticket", t_hv.to_str().unwrap())
+            .header("Attest-Ticket", &ticket)
             .send_with_body(body)
             .await;
 
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -832,16 +575,15 @@ mod tests {
 
         let client = TestClient::new(app);
 
-        let _session = registry.get(&id).unwrap();
-        let dummy_mac: [u8; 48] = std::array::from_fn::<u8, 48, _>(|_| rand::random());
-        let t_hv = openhttpa_headers::encode_attest_ticket(12345, &dummy_mac, None);
+        let ticket = valid_ticket(&registry, &id, "localhost");
 
         let body = serde_json::json!({ "ciphertext": "@@!invalid-base64" }).to_string();
 
         let res = client
             .post("/test")
             .header(HDR_ATTEST_BASE_ID.as_str(), &id.to_string())
-            .header("Attest-Ticket", t_hv.to_str().unwrap())
+            .header("Attest-Ticket", &ticket)
+            .header("Host", "localhost")
             .send_with_body(body)
             .await;
 
@@ -850,7 +592,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_encrypted_json_decryption_failure() {
-        use base64::Engine;
         let (registry, id) = setup_registry();
         let app = Router::new()
             .route(
@@ -861,16 +602,15 @@ mod tests {
 
         let client = TestClient::new(app);
 
-        let _session = registry.get(&id).unwrap();
-        let dummy_mac: [u8; 48] = std::array::from_fn::<u8, 48, _>(|_| rand::random());
-        let t_hv = openhttpa_headers::encode_attest_ticket(12345, &dummy_mac, None);
+        let ticket = valid_ticket(&registry, &id, "localhost");
 
-        let body = serde_json::json!({ "ciphertext": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"not-a-real-ciphertext-with-valid-mac") }).to_string();
+        let body = serde_json::json!({ "ciphertext": "00".repeat(32) }).to_string();
 
         let res = client
             .post("/test")
             .header(HDR_ATTEST_BASE_ID.as_str(), &id.to_string())
-            .header("Attest-Ticket", t_hv.to_str().unwrap())
+            .header("Attest-Ticket", &ticket)
+            .header("Host", "localhost")
             .send_with_body(body)
             .await;
 
@@ -889,9 +629,7 @@ mod tests {
 
         let client = TestClient::new(app);
 
-        let _session = registry.get(&id).unwrap();
-        let dummy_mac: [u8; 48] = std::array::from_fn::<u8, 48, _>(|_| rand::random());
-        let t_hv = openhttpa_headers::encode_attest_ticket(12345, &dummy_mac, None);
+        let ticket = valid_ticket(&registry, &id, "localhost");
 
         // Axum Json extractor defaults to 2MB limit. We generate 3MB.
         let massive_ciphertext = "A".repeat(3 * 1024 * 1024);
@@ -900,29 +638,11 @@ mod tests {
         let res = client
             .post("/test")
             .header(HDR_ATTEST_BASE_ID.as_str(), &id.to_string())
-            .header("Attest-Ticket", t_hv.to_str().unwrap())
+            .header("Attest-Ticket", &ticket)
+            .header("Host", "localhost")
             .send_with_body(body)
             .await;
 
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
-    #[tokio::test]
-    async fn test_stream_frame_reader_max_size() {
-        use futures::stream;
-        let mut huge_frame = Vec::new();
-        huge_frame.extend_from_slice(&(u32::MAX).to_be_bytes()); // 4GB length!
-        huge_frame.extend_from_slice(&[0u8; 16]); // some arbitrary data
-
-        let chunk = bytes::Bytes::from(huge_frame);
-        // Mock stream yielding our malicious chunk
-        let mock_stream = stream::iter(vec![Ok::<_, axum::Error>(chunk)]);
-
-        let mut reader = StreamFrameReader::new(mock_stream);
-        let res = reader.next_frame().await;
-
-        assert!(res.is_err());
-        let err = res.unwrap_err();
-        assert!(err.contains("exceeds maximum allowed"));
     }
 }

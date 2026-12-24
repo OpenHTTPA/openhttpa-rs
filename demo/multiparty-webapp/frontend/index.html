@@ -2590,10 +2590,7 @@
             }
             const encrypted = await resp.json();
 
-            // CRITICAL: Every encrypted response MUST be unsealed to increment the
-            // server_counter (nonce) in the Wasm module, otherwise subsequent
-            // calls like getResult() will fail with aead::Error due to desync.
-            const plaintextRes = wasmModule.openhttpa_unseal(proof.base_id, encrypted.ciphertext);
+            const plaintextRes = unsealResponse(proof.base_id, sealed.counter, encrypted);
             const data = JSON.parse(plaintextRes);
 
             document.getElementById('sub-ok').textContent = '✓ ' + party_id + ' submitted ' + value;
@@ -2608,15 +2605,36 @@
         }
       }
 
+      // Open the server's answer to request number `request`, and to no other.
+      function unsealResponse(baseId, request, body) {
+        return wasmModule.openhttpa_unseal(
+          baseId,
+          BigInt(request),
+          BigInt(body.nonce),
+          body.ciphertext,
+        );
+      }
+
       async function getResult() {
         logA(ts() + '<span class="ls">\u2192 GET /api/result</span>');
 
         try {
           const proof = await ensureSession();
           const baseId = proof.base_id;
+          // The ticket proves this page holds the session; the ID alone is public.
+          const sealed = JSON.parse(wasmModule.openhttpa_seal(baseId, ''));
+          const ticket = wasmModule.openhttpa_compute_ticket(
+            baseId,
+            BigInt(sealed.counter),
+            'GET',
+            '/api/result',
+            null,
+            JSON.stringify({ 'attest-base-id': baseId, host: API_HOST }),
+          );
           const resp = await fetch(API + '/api/result', {
             headers: {
               'Attest-Base-ID': baseId,
+              'Attest-Ticket': ticket,
             },
           });
           let encrypted;
@@ -2633,7 +2651,7 @@
           );
           logA(ts() + '<span class="lk">✓ Result received</span>');
 
-          const plaintext = wasmModule.openhttpa_unseal(baseId, encrypted.ciphertext);
+          const plaintext = unsealResponse(baseId, sealed.counter, encrypted);
 
           const data = JSON.parse(plaintext);
 
@@ -2747,7 +2765,7 @@
           );
           logA(ts() + '<span class="lk">✓ Result received</span>');
 
-          const resPlaintext = wasmModule.openhttpa_unseal(proof.base_id, encrypted.ciphertext);
+          const resPlaintext = unsealResponse(proof.base_id, sealed.counter, encrypted);
           const data = JSON.parse(resPlaintext);
 
           const resEl = document.getElementById('mcp-result');
@@ -2841,7 +2859,7 @@
           );
 
           // Step 4: Unseal the response
-          const resPlaintext = wasmModule.openhttpa_unseal(proof.base_id, encrypted.ciphertext);
+          const resPlaintext = unsealResponse(proof.base_id, sealed.counter, encrypted);
           const data = JSON.parse(resPlaintext);
 
           document.getElementById('a2a-status').textContent = '✓ Message sent: ' + data.status;
@@ -2986,23 +3004,6 @@
         try {
           const proof = await ensureSession();
 
-          // Derive fresh per-WebSocket HKDF-SHA384 subkeys and reset WS counters
-          let wsSaltQuery = '';
-          if (wasmModule && wasmModule.openhttpa_ws_init) {
-            try {
-              const wsSalt = wasmModule.openhttpa_ws_init(proof.base_id);
-              wsSaltQuery = '&ws-salt=' + encodeURIComponent(wsSalt);
-            } catch (e) {
-              console.warn('[ws] Failed to init WS subkeys:', e);
-            }
-          } else if (wasmModule && wasmModule.openhttpa_ws_reset) {
-            try {
-              wasmModule.openhttpa_ws_reset(proof.base_id);
-            } catch (e) {
-              console.warn('[ws] Failed to reset WS counters:', e);
-            }
-          }
-
           logA(
             ts() + '<span class="lk">✓ Session ready: ' + proof.base_id.slice(0, 8) + '...</span>',
           );
@@ -3016,11 +3017,17 @@
             wsBase = wsBase.replace('http://', 'ws://').replace('https://', 'wss://');
           }
 
-          // Use query parameters for AtbId and per-WS HKDF salt
-          const wsUrl = wsBase + '/api/ws?atb-id=' + proof.base_id + wsSaltQuery;
+          const wsUrl = wsBase + '/api/ws';
+          // Fresh keys for this connection, and a ticket that proves the session
+          const protocols = wasmModule.openhttpa_ws_open(
+            proof.base_id,
+            '/api/ws',
+            undefined,
+            new URL(wsUrl).host,
+          );
 
           logA(ts() + '<span class="ls">→ WS ' + wsUrl + '</span>');
-          ws = new WebSocket(wsUrl);
+          ws = new WebSocket(wsUrl, protocols);
           ws.binaryType = 'arraybuffer';
 
           ws.onopen = () => {
@@ -3044,6 +3051,7 @@
               appendWsLog('Server', plaintext);
             } catch (e) {
               logA(ts() + '<span class="le">✗ WS Decryption failed: ' + e + '</span>');
+              ws.close();
             }
           };
 
@@ -3256,6 +3264,7 @@
           const reader = response.body.getReader();
           let cumulativeHash = '00'.repeat(48); // Initial hash (all zeros) in hex
           let buffer = new Uint8Array(0);
+          let sawLast = false;
 
           while (true) {
             const { done, value } = await reader.read();
@@ -3274,17 +3283,27 @@
 
             // Process all complete frames in buffer
             while (buffer.length >= 12) {
-              const len = new DataView(buffer.buffer, buffer.byteOffset, 4).getUint32(0);
+              const len =
+                new DataView(buffer.buffer, buffer.byteOffset, 4).getUint32(0) & 0x7fffffff;
               if (buffer.length < 12 + len) break; // Incomplete frame
 
-              // Extract [Counter (8b)] || [Ciphertext]
-              const frameBytes = buffer.slice(4, 12 + len);
+              const frameBytes = buffer.slice(0, 12 + len);
 
               // Decrypt chunk
-              const result = wasmModule.openhttpa_unseal_chunk(baseId, frameBytes, cumulativeHash);
+              const result = wasmModule.openhttpa_unseal_chunk(
+                baseId,
+                BigInt(counter),
+                frameBytes,
+                cumulativeHash,
+              );
 
               let plaintext = result.get('plaintext');
               cumulativeHash = result.get('next_hash');
+              if (result.get('last')) {
+                sawLast = true;
+                buffer = buffer.slice(12 + len);
+                break;
+              }
 
               try {
                 const parsed = JSON.parse(plaintext);
@@ -3316,6 +3335,7 @@
             }
           }
 
+          if (!sawLast) throw new Error('response was cut short');
           logA(ts() + '<span class="lk">✓ Streaming complete</span>');
         } catch (e) {
           console.error('[stream] Error:', e);
@@ -3390,7 +3410,7 @@
           const resJson = await response.json();
           if (resJson.error) throw new Error(resJson.error);
 
-          const unsealed = wasmModule.openhttpa_unseal(baseId, resJson.ciphertext);
+          const unsealed = unsealResponse(baseId, counter, resJson);
           const oracleRes = JSON.parse(unsealed);
 
           if (oracleRes.error) {

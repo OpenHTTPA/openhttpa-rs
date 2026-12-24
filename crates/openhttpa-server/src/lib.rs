@@ -26,6 +26,7 @@ pub mod atb_registry;
 pub mod builder;
 pub mod extractors;
 pub mod handlers;
+pub mod json_handshake;
 pub mod middleware;
 pub mod rate_limit;
 pub mod replay_guard_fs;

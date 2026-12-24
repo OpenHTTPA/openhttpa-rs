@@ -11,6 +11,38 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+- **⚠️ BREAKING: responses, streams and WebSockets are bound to their request (AUD-01, ADR-008).**
+  Upgrade clients and servers together. The handshake is unchanged. Someone on the network path could:
+  - hold back a response and deliver it as the answer to a later request;
+  - cut a stream between two frames without anyone noticing;
+  - change the method, path or query of a streamed request, or of any request to the ingress, the C and
+    Go bindings or the Caddy module, because they never checked the ticket;
+  - open a WebSocket with just a session id, and repeat the connection salt to force AES-GCM nonce
+    reuse or replay an old connection. `Attest-WS-Salt` is gone.
+- **Resumption tickets no longer reuse nonces after a restart (AUD-02).** The counter was saved only on
+  rotation. Each ticket now has its own key. Old tickets are refused and clients do a full handshake.
+- **⚠️ BREAKING: Azure MAA and Intel Trust Authority verifiers rewritten (AUD-03).** They could not
+  parse the services' real signing keys, looked for claims under wrong names, and accepted a token that
+  did not mention debug mode. They now check the session binding, debug flag, measurement and TCB
+  status, and nothing passes until you list the measurements you trust. `new` is now `try_new`.
+- **0-RTT tickets are used up only after the request is authenticated (AUD-04).** Anyone who saw a
+  ticket could invalidate it.
+- **State files fail closed (AUD-05).** A damaged `FileReplayGuard` or `FileNonceSequence` file, or a
+  nonce file deleted while in use, restarted the count. All three are errors now, and
+  `FileReplayGuard::new` returns a `Result`.
+- **JSON handshakes return the server's evidence (AUD-06).** The C library, ingress and nginx module
+  left out the TEE quote, so their clients had nothing to verify.
+- **nginx and Caddy modules (AUD-07).** nginx used request memory from another thread. Caddy sent
+  plaintext if a backend flushed or hijacked the connection, ignored unknown options, and sealed
+  oversized responses cut short. The Envoy filter let clients set `X-OpenHTTPA-Proxied` themselves.
+- **Federation manifests (AUD-08).** An older signed manifest can no longer replace a newer one, a
+  quorum of zero trusts nothing, and an unknown debug status counts as debug.
+- **A malicious server could crash the client** with an absurd `Attest-Expires` value (AUD-09).
+- **⚠️ BREAKING: removed `with_bypass` from the LLM client (AUD-11).** It was documented as test-only,
+  but it was public in release builds and sent prompts unencrypted to `127.0.0.1:8080`.
+- **Provenance is labelled as what it is (AUD-10).** `Attest-Provenance` entries were documented as
+  signed, but nothing signs or checks them. Admission policies now see them as
+  `unverified_provenance`. **Rego policies that read `input.provenance` must be changed.**
 - **⚠️ BREAKING: removed `openhttpa-contract`.** `OpenHttpaOracleVerifier.sol` checked only field
   lengths and a prefix, never the quote or the ZK receipt, then returned `true`, so anyone could forge
   a verified payload. On-chain verification is now out of scope. **Stop relying on any deployed copy.**
@@ -96,7 +128,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **Comprehensive Production-Readiness Security Audit (AUD-01 through AUD-17)**:
   - **Fail-closed attestation & TEE**: `TpmVerifier` now enforces `qudd == report_data` and fails closed on signature errors; `TpmTeeAdapter` fails closed until real `tss-esapi` quoting is wired; `FederatedVerifier` verifies ML-DSA-65 signatures over canonical manifest bytes, deduplicates quorum validators, and forbids `InsecureSkipSignatureCheck` in release builds; `MockTeeProvider` hardware guard now covers `QuoteType::AwsNitro`; `VerificationResult::reject_debug_builds` checks composite `secondary` quotes recursively; `verify_signed_eat` enforces `claims.exp`.
-  - **Cryptographic & replay hardening**: `attested_ws_upgrade` derives per-connection HKDF-SHA384 WebSocket subkeys/IVs with a fresh 16-byte CSPRNG `Attest-WS-Salt` to prevent AEAD nonce reuse; `OpenHttpaServerBuilder::new()` generates a CSPRNG default challenge HMAC key instead of `[0u8; 32]`; `NonceManager::next_send_nonce` and `TicketKey::try_next_nonce` use overflow-checked CAS loops; `FileNonceStorage` adds mutex serialization, `sync_all()`, and fail-closed `load()`; `AttestSession::with_keys_for_trr` defers `StrictMonotonic` state commit until after authentication; `Rtt0ResumptionMiddleware` returns `401`/`425` immediately on invalid/replayed tickets and scopes `LocalReplayGuard` keys by `atb_id`; `ReplayGuard` fixes 32-bit truncation; `hpke` and `ticket` buffers are zeroized; `SessionKeyMaterial` redacts `Debug` output; `OpenHttpaClientBuilder` defaults `strict_attestation` to `true`.
+  - **Cryptographic & replay hardening**: `OpenHttpaServerBuilder::new()` generates a CSPRNG default challenge HMAC key instead of `[0u8; 32]`; `NonceManager::next_send_nonce` uses an overflow-checked CAS loop; `FileNonceStorage` adds mutex serialization, `sync_all()`, and fail-closed `load()`; `AttestSession::with_keys_for_trr` defers `StrictMonotonic` state commit until after authentication; `Rtt0ResumptionMiddleware` returns `401`/`425` immediately on invalid/replayed tickets and scopes `LocalReplayGuard` keys by `atb_id`; `ReplayGuard` fixes 32-bit truncation; `hpke` and `ticket` buffers are zeroized; `SessionKeyMaterial` redacts `Debug` output; `OpenHttpaClientBuilder` defaults `strict_attestation` to `true`.
   - **Services, FFI, DoS & supply chain**: Hardened `openhttpa-oracle` SSRF (no redirects, DNS IP validation, IPv4-mapped IPv6 checks, 10 MiB response cap), `openhttpa-zk` (fail-closed release verification without `zk` feature, 4 MiB bincode cap), `openhttpa-agent-server` (release posture/auth fail-closed), `openhttpa-fabric` (enclave-scoped AIQL cache key, full-delta quote binding), `openhttpa-server` (dynamic Rego inputs, bounded WS/rate-limiter/stream), `openhttpa-client` (16 MiB stream frame cap), `openhttpa-transport` (default timeouts), `openhttpa-llm` (no raw prompt logging), `openhttpa-telemetry` (no panics in tracing layer), `bindings/{c,java,python,nodejs}` (null checks, `catch_unwind`, `.try_build()`), `modules/{nginx,caddy}` (saved body filter chain, bounds checks, hex-decoded decrypt), `.github/workflows/{ci,release}.yml` (fork-PR self-hosted guard, env var casing), `docs/ietf/draft-openhttpa-protocol-02.md` (HKDF `0x00` delimiter and AHL `6::query` alignment), and updated 29 crates in `Cargo.lock` (resolving 15 RustSec advisories and yanked `risc0` crates).
 
 - **⚠️ BREAKING (ADR-005): ML-DSA-65 identity signatures use FIPS 204 context strings.** The
@@ -324,6 +356,9 @@ is still allowed (for unauthenticated modes).
 
 ### Fixed
 
+- ML-DSA-65 evidence tokens name the right COSE algorithm (-49). They said -46, which is HSS/LMS.
+- `make example-*` works again for the LLM, federation, GPU, orchestration and oblivious examples, and
+  mock SEV-SNP quotes verify.
 - Docker images build again. Their Rust base images (1.88 and 1.91) were older than the workspace
   MSRV and than `cargo-chef` needs. `deploy/tee-ingress` moves from Debian bullseye to bookworm.
 - The agent demo no longer claims that it verified the server's TEE. It waited one second and logged

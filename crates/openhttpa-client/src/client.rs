@@ -9,19 +9,15 @@ use http::Uri;
 use thiserror::Error;
 use tracing::instrument;
 
-use hmac::{Hmac, KeyInit, Mac};
 use openhttpa_attestation::verifier::QuoteVerifier;
 use openhttpa_core::handshake::ClientKeyShare;
-use openhttpa_core::session::AttestSession;
-use openhttpa_crypto::aead::{AeadAlgorithm, AeadNonce, BoundAeadKey};
+use openhttpa_core::session::{AttestSession, Side, StreamOpener, StreamSealer};
 use openhttpa_crypto::key_exchange::HybridKemPair;
-use openhttpa_headers::{HDR_ATTEST_BASE_ID, HDR_ATTEST_TICKET};
+use openhttpa_headers::record::STREAM_CONTENT_TYPE;
 use openhttpa_proto::{CipherSuite, ProtocolVersion};
 use openhttpa_tee::{QuoteRequest, provider::TeeProvider};
 use openhttpa_transport::connection::{AttestTransport, TransportRequest};
-use sha2::{Digest, Sha384};
-
-type HmacSha384 = Hmac<Sha384>;
+use sha2::Digest;
 
 use crate::builder::OpenHttpaClientBuilder;
 
@@ -290,12 +286,16 @@ impl OpenHttpaClient {
             openhttpa_core::handshake::SessionKeys::derive(hybrid_ss.as_bytes(), &transcript_hash)
                 .map_err(|e| ClientError::Handshake(format!("key derivation failed: {e}")))?;
 
+        let expires_at = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(resp_hdrs.expires_secs))
+            .ok_or_else(|| ClientError::Handshake("absurd session lifetime".to_owned()))?;
+
         Ok(AttestSession::new(
             resp_hdrs.base_id,
             self.cipher_suite,
             ProtocolVersion::V2,
             session_keys,
-            std::time::Instant::now() + std::time::Duration::from_secs(resp_hdrs.expires_secs),
+            expires_at,
             openhttpa_core::ReplayStrategy::default(),
             attestation_result,
         ))
@@ -549,12 +549,13 @@ impl OpenHttpaClient {
 
     /// Send a trusted request on an attested session with streaming body.
     ///
-    /// Encrypts each chunk of the input stream and returns a stream of encrypted tokens.
-    /// Implements Binary Framing: `[Length (4b)] || [Counter (8b)] || [Ciphertext]`.
+    /// Encrypts each chunk of the input stream and returns the decrypted response
+    /// stream. The returned stream yields an error if the response is not
+    /// authentic or was cut short, so read it to the end before acting on it as
+    /// a whole.
     ///
     /// # Errors
     /// Returns [`Err`] if encryption or transmission fails.
-    #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
     #[instrument(skip(self, session, body_stream))]
     pub async fn trusted_request_streaming(
         &self,
@@ -571,7 +572,6 @@ impl OpenHttpaClient {
             .transport
             .as_ref()
             .ok_or_else(|| ClientError::Transport("No transport configured".to_string()))?;
-        let base_id = session.state().id;
 
         let mut base_uri_str = self.server_uri.to_string();
         if base_uri_str.ends_with('/') && path.starts_with('/') {
@@ -583,103 +583,26 @@ impl OpenHttpaClient {
         })?;
         let final_path = full_uri.path();
 
-        // 1. Initial AAD and Headers
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.to_string().as_bytes());
-
-        // We use a dummy seal to get the headers and initial MAC
-        let (headers, _, _) = Self::seal_request_body(
-            session,
-            method,
-            final_path,
-            full_uri.query(),
-            ahl_authority(&full_uri),
-            b"", // Empty initial body for header binding
-            &aad,
-            None,
-            None,
-        )?;
-
-        let mut headers = headers;
+        // The ticket authenticates the request line and headers. It takes a
+        // request number of its own; the frames are bound to that number.
+        let mut headers = http::HeaderMap::new();
+        let (request, _) = session
+            .seal_request(
+                method,
+                final_path,
+                full_uri.query(),
+                ahl_authority(&full_uri),
+                &mut headers,
+                b"",
+                None,
+            )
+            .map_err(|e| ClientError::Handshake(e.to_string()))?;
         headers.insert(
             http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/x-openhttpa-stream"),
+            http::HeaderValue::from_static(STREAM_CONTENT_TYPE),
         );
-
-        // 2. Wrap body stream in encryption
-        use futures::StreamExt;
-        use http_body_util::BodyExt;
-        let session = session.clone();
-        let current_aad = aad.clone();
-
-        let encrypted_stream = body_stream.into_data_stream().scan(
-            (session.clone(), current_aad, [0u8; 48]),
-            |(session, current_aad, cumulative_hash), chunk_res| {
-                let chunk = match chunk_res {
-                    Ok(c) => c,
-                    Err(e) => return futures::future::ready(Some(Err(std::io::Error::other(e)))),
-                };
-
-                // O-03: Unified nonce generation via aws-lc-rs SystemRandom.
-                let mut nonce_bytes = [0u8; 8];
-                let rng = openhttpa_crypto::rand::SystemRandom::new();
-                if openhttpa_crypto::rand::SecureRandom::fill(&rng, &mut nonce_bytes).is_err() {
-                    return futures::future::ready(Some(Err(std::io::Error::other("RNG failure"))));
-                }
-                let nonce = u64::from_be_bytes(nonce_bytes);
-
-                let res = session.with_keys_for_trr(nonce, |keys, counter| {
-                    let mut nonce_bytes = [0u8; 12];
-                    nonce_bytes.copy_from_slice(&keys.client_write_iv);
-                    let count_bytes = counter.to_be_bytes();
-                    for (i, b) in count_bytes.iter().enumerate() {
-                        nonce_bytes[4 + i] ^= b;
-                    }
-                    let aead_nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&nonce_bytes)
-                        .map_err(|_| {
-                            ClientError::Handshake("nonce length invariant violated".to_owned())
-                        })?;
-
-                    let key = openhttpa_crypto::aead::AeadKey::new(
-                        openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                        &keys.client_write_key,
-                    )
-                    .map_err(|e| ClientError::Handshake(e.to_string()))?;
-
-                    let mut chunk_aad = current_aad.clone();
-                    chunk_aad.extend_from_slice(cumulative_hash);
-
-                    let mut data = chunk.to_vec();
-                    key.seal_in_place(&aead_nonce, &chunk_aad, &mut data)
-                        .map_err(|e| ClientError::Handshake(format!("Stream enc fail: {e:?}")))?;
-
-                    // Update cumulative hash
-                    let mut hasher = Sha384::new();
-                    hasher.update(*cumulative_hash);
-                    hasher.update(&data);
-                    *cumulative_hash = hasher.finalize().into();
-
-                    let mut frame = Vec::with_capacity(4 + 8 + data.len());
-                    frame.extend_from_slice(
-                        &u32::try_from(data.len())
-                            .expect("frame too large")
-                            .to_be_bytes(),
-                    );
-                    frame.extend_from_slice(&counter.to_be_bytes());
-                    frame.extend_from_slice(&data);
-
-                    Ok::<Vec<u8>, ClientError>(frame)
-                });
-
-                match res {
-                    Ok(Ok(v)) => futures::future::ready(Some(Ok(bytes::Bytes::from(v)))),
-                    Ok(Err(e)) => futures::future::ready(Some(Err(std::io::Error::other(e)))),
-                    Err(e) => {
-                        futures::future::ready(Some(Err(std::io::Error::other(e.to_string()))))
-                    }
-                }
-            },
-        );
+        let sealed = StreamSealer::new(session.clone(), Side::Client, request)
+            .seal_all(http_body_util::BodyExt::into_data_stream(body_stream));
 
         let req = TransportRequest {
             method: http::Method::from_bytes(method.as_bytes()).map_err(|e| {
@@ -687,7 +610,7 @@ impl OpenHttpaClient {
             })?,
             uri: full_uri,
             headers,
-            body: openhttpa_transport::connection::full_body_from_stream(encrypted_stream),
+            body: openhttpa_transport::connection::full_body_from_stream(sealed),
             trailers: None,
         };
 
@@ -703,70 +626,10 @@ impl OpenHttpaClient {
             )));
         }
 
-        // 3. Decapsulate Response stream
-        let session = session.clone();
-        let resp_cumulative_hash = [0u8; 48];
-        let reader = StreamFrameReader::new(resp.body.into_data_stream());
-
-        let decrypted_stream = futures::stream::unfold(
-            (reader, session, aad, resp_cumulative_hash),
-            |(mut reader, session, aad, prev_hash)| async move {
-                let frame = match reader.next_frame().await {
-                    Ok(Some(f)) => f,
-                    Ok(None) => return None,
-                    Err(e) => return Some((Err(e), (reader, session, aad, prev_hash))),
-                };
-
-                let res = session.with_keys_for_trs(|keys, _counter| {
-                    let mut nonce_bytes = [0u8; 12];
-                    nonce_bytes.copy_from_slice(&keys.server_write_iv);
-                    let count_bytes = frame.counter.to_be_bytes();
-                    for (i, b) in count_bytes.iter().enumerate() {
-                        nonce_bytes[4 + i] ^= b;
-                    }
-                    let aead_nonce = AeadNonce::from_slice(&nonce_bytes).map_err(|_| {
-                        ClientError::Handshake("nonce length invariant violated".to_owned())
-                    })?;
-
-                    let key = openhttpa_crypto::aead::AeadKey::new(
-                        AeadAlgorithm::Aes256Gcm,
-                        &keys.server_write_key,
-                    )
-                    .map_err(|e| ClientError::Handshake(e.to_string()))?;
-
-                    let mut chunk_aad = aad.clone();
-                    chunk_aad.extend_from_slice(&prev_hash);
-
-                    let mut ciphertext = frame.ciphertext;
-
-                    // Update hash BEFORE in-place decryption
-                    let mut hasher = Sha384::new();
-                    hasher.update(prev_hash);
-                    hasher.update(&ciphertext);
-                    let next_hash = hasher.finalize().into();
-
-                    let p = key
-                        .open_in_place(&aead_nonce, &chunk_aad, &mut ciphertext)
-                        .map_err(|e| ClientError::Handshake(format!("Stream dec fail: {e:?}")))?;
-
-                    Ok::<(Vec<u8>, [u8; 48]), ClientError>((p.to_vec(), next_hash))
-                });
-
-                match res {
-                    Ok(Ok((p, next_h))) => {
-                        Some((Ok(bytes::Bytes::from(p)), (reader, session, aad, next_h)))
-                    }
-                    Ok(Err(e)) => Some((Err(e), (reader, session, aad, prev_hash))),
-                    Err(e) => Some((
-                        Err(ClientError::Handshake(e.to_string())),
-                        (reader, session, aad, prev_hash),
-                    )),
-                }
-            },
-        );
-
+        let opened = StreamOpener::new(session.clone(), Side::Client, request)
+            .open_all(http_body_util::BodyExt::into_data_stream(resp.body));
         Ok(openhttpa_transport::connection::full_body_from_stream(
-            decrypted_stream,
+            opened,
         ))
     }
 
@@ -809,7 +672,6 @@ impl OpenHttpaClient {
             .transport
             .as_ref()
             .ok_or_else(|| ClientError::Transport("No transport configured".to_string()))?;
-        let base_id = session.state().id;
 
         // Construct full URI for transport and extract the path for AHL binding.
         // This ensures that even if the route is nested (e.g. under /api),
@@ -825,21 +687,18 @@ impl OpenHttpaClient {
         let final_path = full_uri.path();
 
         // 1. Seal body with session keys.
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id.to_string().as_bytes());
-
-        let (headers, encrypted_body, _) = Self::seal_request_body(
-            session,
-            method,
-            final_path,
-            full_uri.query(),
-            ahl_authority(&full_uri),
-            body,
-            &aad,
-            extra_headers.as_ref(),
-            rtt0_salt,
-        )?;
-        let (mut headers, encrypted_body, _nonce) = (headers, encrypted_body, 0u64);
+        let mut headers = extra_headers.unwrap_or_default();
+        let (request, encrypted_body) = session
+            .seal_request(
+                method,
+                final_path,
+                full_uri.query(),
+                ahl_authority(&full_uri),
+                &mut headers,
+                body,
+                rtt0_salt,
+            )
+            .map_err(|e| ClientError::Handshake(e.to_string()))?;
         headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
@@ -878,7 +737,7 @@ impl OpenHttpaClient {
                 .await
                 .map_err(|e| ClientError::Transport(e.to_string()))?;
 
-        Self::unseal_response_body(session, &resp_bytes, &aad)
+        Self::unseal_response_body(session, request, &resp_bytes)
     }
 
     /// Send a 0-RTT trusted request using a resumption ticket.
@@ -945,186 +804,23 @@ impl OpenHttpaClient {
             .await
     }
 
-    // Private plumbing shared by the 1-RTT, streaming and 0-RTT paths.
-    #[allow(clippy::too_many_arguments)]
-    fn seal_request_body(
-        session: &AttestSession,
-        method: &str,
-        path: &str,
-        query: Option<&str>,
-        authority: &str,
-        body: &[u8],
-        aad: &[u8],
-        extra_headers: Option<&http::HeaderMap>,
-        rtt0_salt: Option<[u8; 16]>,
-    ) -> Result<(http::HeaderMap, Vec<u8>, u64), ClientError> {
-        let base_id = session.state().id;
-
-        session
-            .with_keys_for_next_trr(|keys, counter| {
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes.copy_from_slice(&keys.client_write_iv);
-                let count_bytes = counter.to_be_bytes();
-                for (i, b) in count_bytes.iter().enumerate() {
-                    nonce_bytes[4 + i] ^= b;
-                }
-                let aead_nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&nonce_bytes)
-                    .map_err(|_| {
-                        ClientError::Handshake("nonce length invariant violated".to_owned())
-                    })?;
-
-                // The server derives the nonce from the wire counter, so seal with that exact
-                // nonce; a fresh `BoundAeadKey` would restart its own counter at 1 every request.
-                let key = openhttpa_crypto::aead::AeadKey::new(
-                    openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                    &keys.client_write_key,
-                )
-                .map_err(|e| ClientError::Handshake(format!("Key setup failed: {e}")))?;
-
-                let mut data = body.to_vec();
-                key.seal_in_place(&aead_nonce, aad, &mut data)
-                    .map_err(|e| ClientError::Handshake(format!("Encryption failed: {e:?}")))?;
-
-                let mut hdrs = extra_headers.map_or_else(http::HeaderMap::new, Clone::clone);
-                hdrs.insert(
-                    &*HDR_ATTEST_BASE_ID,
-                    http::HeaderValue::from_str(&base_id.to_string()).map_err(|e| {
-                        ClientError::Handshake(format!("invalid base-id header value: {e}"))
-                    })?,
-                );
-
-                let mut hmac = HmacSha384::new_from_slice(&keys.client_mac_key)
-                    .map_err(|e| ClientError::Handshake(format!("HMAC key setup failed: {e}")))?;
-                hmac.update(&counter.to_be_bytes());
-                // SEC-01: pass query so that parameter manipulation is detected.
-                openhttpa_headers::update_ahl(method, path, query, authority, &hdrs, |chunk| {
-                    hmac.update(chunk);
-                })
-                .map_err(|e| ClientError::Handshake(format!("AHL error: {e}")))?;
-                let mac = hmac.finalize().into_bytes().to_vec();
-
-                hdrs.insert(
-                    &*HDR_ATTEST_TICKET,
-                    openhttpa_headers::encode_attest_ticket(counter, &mac, rtt0_salt),
-                );
-
-                Ok::<(_, _, _), ClientError>((hdrs, data, counter))
-            })
-            .map_err(|e| ClientError::Handshake(e.to_string()))?
-    }
-
     fn unseal_response_body(
         session: &AttestSession,
+        request: u64,
         resp_body: &[u8],
-        aad: &[u8],
     ) -> Result<Vec<u8>, ClientError> {
-        let body_json: serde_json::Value = serde_json::from_slice(resp_body)
+        #[derive(serde::Deserialize)]
+        struct Sealed {
+            nonce: u64,
+            ciphertext: String,
+        }
+        let sealed: Sealed = serde_json::from_slice(resp_body)
             .map_err(|e| ClientError::Serialisation(e.to_string()))?;
-
-        let ciphertext_hex = body_json["ciphertext"].as_str().ok_or_else(|| {
-            ClientError::Serialisation("Missing ciphertext in response".to_string())
-        })?;
-        let mut ciphertext =
-            hex::decode(ciphertext_hex).map_err(|e| ClientError::Serialisation(e.to_string()))?;
-
+        let ciphertext = hex::decode(&sealed.ciphertext)
+            .map_err(|e| ClientError::Serialisation(e.to_string()))?;
         session
-            .with_keys_for_trs(|keys, counter| {
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes.copy_from_slice(&keys.server_write_iv);
-                let count_bytes = counter.to_be_bytes();
-                for (i, b) in count_bytes.iter().enumerate() {
-                    nonce_bytes[4 + i] ^= b;
-                }
-                let aead_nonce =
-                    AeadNonce::from_slice(&nonce_bytes).expect("AeadNonce is 12 bytes");
-
-                let bound_key = BoundAeadKey::new(
-                    AeadAlgorithm::Aes256Gcm,
-                    &keys.server_write_key,
-                    keys.server_write_iv
-                        .clone()
-                        .try_into()
-                        .expect("IV is 12 bytes"),
-                )
-                .map_err(|e| ClientError::Handshake(format!("Key setup failed: {e}")))?;
-
-                let p = bound_key
-                    .open(&aead_nonce, aad, &mut ciphertext)
-                    .map_err(|e| ClientError::Handshake(format!("Decryption failed: {e:?}")))?;
-
-                Ok::<Vec<u8>, ClientError>(p.to_vec())
-            })
-            .map_err(|e| ClientError::Handshake(e.to_string()))?
-    }
-}
-
-struct StreamFrame {
-    counter: u64,
-    ciphertext: Vec<u8>,
-}
-
-struct StreamFrameReader<S> {
-    stream: S,
-    buffer: bytes::BytesMut,
-}
-
-impl<S> StreamFrameReader<S>
-where
-    S: futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin,
-{
-    fn new(stream: S) -> Self {
-        Self {
-            stream,
-            buffer: bytes::BytesMut::new(),
-        }
-    }
-
-    async fn next_frame(&mut self) -> Result<Option<StreamFrame>, ClientError> {
-        use futures::StreamExt;
-        const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB cap
-
-        loop {
-            // Need at least 4 bytes for length
-            if self.buffer.len() >= 4 {
-                let len = u32::from_be_bytes(
-                    self.buffer[..4]
-                        .try_into()
-                        .expect("Buffer has at least 4 bytes"),
-                ) as usize;
-                if len > MAX_FRAME_SIZE {
-                    return Err(ClientError::Transport(format!(
-                        "Frame size {len} exceeds maximum allowed ({MAX_FRAME_SIZE} bytes)"
-                    )));
-                }
-                // Need length + 8 bytes for counter
-                if self.buffer.len() >= 4 + 8 + len {
-                    let _ = self.buffer.split_to(4); // Remove length
-                    let counter = u64::from_be_bytes(
-                        self.buffer.split_to(8)[..8]
-                            .try_into()
-                            .expect("Split to 8 bytes ensures 8 bytes"),
-                    );
-                    let ciphertext = self.buffer.split_to(len).to_vec();
-                    return Ok(Some(StreamFrame {
-                        counter,
-                        ciphertext,
-                    }));
-                }
-            }
-
-            match self.stream.next().await {
-                Some(Ok(chunk)) => self.buffer.extend_from_slice(&chunk),
-                Some(Err(e)) => return Err(ClientError::Transport(e.to_string())),
-                None => {
-                    if self.buffer.is_empty() {
-                        return Ok(None);
-                    }
-                    return Err(ClientError::Transport(
-                        "Incomplete frame at end of stream".to_owned(),
-                    ));
-                }
-            }
-        }
+            .open_response(request, sealed.nonce, ciphertext)
+            .map_err(|e| ClientError::Handshake(format!("response: {e}")))
     }
 }
 

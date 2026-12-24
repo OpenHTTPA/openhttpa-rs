@@ -3,17 +3,14 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode};
-use openhttpa_core::handshake::{AtHsExecutor, AtHsRequest, ClientKeyShare};
-use openhttpa_core::session::{AttestSession, ReplayStrategy};
-use openhttpa_crypto::aead::{AeadAlgorithm, AeadKey, AeadNonce};
-use openhttpa_proto::{CipherSuite, ProtocolVersion};
+use openhttpa_core::handshake::AtHsExecutor;
 
 /// Maximum allowed HTTP request body size (2 MiB) to prevent unauthenticated OOM DoS.
 const MAX_INGRESS_BODY_BYTES: usize = 2 * 1024 * 1024;
 use openhttpa_server::AtbRegistry;
+use openhttpa_server::json_handshake::{JsonHandshake, JsonHandshakeError};
 use openhttpa_tee::TeeProvider;
 use serde::Deserialize;
-use std::str::FromStr;
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -45,14 +42,6 @@ impl IngressRouter {
         // producer.send(...)
         Ok(())
     }
-}
-
-#[derive(Deserialize)]
-struct HandshakeRequestBody {
-    client_random: String,
-    client_challenge: String,
-    ecdhe_public: String,
-    mlkem_public: String,
 }
 
 #[derive(Deserialize)]
@@ -91,84 +80,34 @@ async fn handle_handshake(
         Ok(collected) => collected.to_bytes(),
         Err(_) => return Ok(bad_request("Request body too large or unreadable")),
     };
-    let body: HandshakeRequestBody = match serde_json::from_slice(&whole_body) {
-        Ok(b) => b,
-        Err(_) => return Ok(bad_request("Invalid JSON")),
+    let Ok(body) = serde_json::from_slice(&whole_body) else {
+        return Ok(bad_request("Invalid JSON"));
     };
-
-    let Some(client_random) = decode_hex_32(&body.client_random) else {
-        return Ok(bad_request("Invalid client_random (expected 32-byte hex)"));
+    let handshake = JsonHandshake {
+        executor: &executor,
+        registry: &registry,
+        tee: &*provider,
+        verifier: None,
+        identity_key: None,
+        ttl: std::time::Duration::from_secs(3600),
     };
-    let Some(client_challenge) = decode_hex_48(&body.client_challenge) else {
-        return Ok(bad_request(
-            "Invalid client_challenge (expected 48-byte hex)",
-        ));
-    };
-    let Ok(ecdhe_public) = hex::decode(&body.ecdhe_public) else {
-        return Ok(bad_request("Invalid ecdhe_public hex"));
-    };
-    let Ok(mlkem_public) = hex::decode(&body.mlkem_public) else {
-        return Ok(bad_request("Invalid mlkem_public hex"));
-    };
-
-    let share = ClientKeyShare {
-        ecdhe_public,
-        mlkem_public,
-        signature_alg: Some(openhttpa_core::handshake::SIG_ALG_ML_DSA_65),
-    };
-
-    let hs_req = AtHsRequest {
-        client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
-        client_versions: &[ProtocolVersion::V2],
-        client_random: &client_random,
-        client_challenge: &client_challenge,
-        client_share: &share,
-        client_quotes: &[],
-        atb_ttl_secs: 3600,
-        provenance: None,
-    };
-
-    let result = executor
-        .execute_server(&hs_req, Some(&*provider), None, None)
-        .await;
-
-    match result {
-        Ok((suite, version, _server_share, hs_res)) => {
-            let session = AttestSession::new(
-                hs_res.atb_id.clone(),
-                suite,
-                version,
-                hs_res.session_keys.clone(),
-                hs_res.expires_at,
-                ReplayStrategy::default(),
-                hs_res.client_attestation_result.clone(),
-            );
-
-            if let Err(e) = registry.insert(session) {
-                error!("Failed to save session: {}", e);
-                return Ok(internal_server_error("Failed to register session"));
-            }
-
-            let response_json = serde_json::json!({
-                "atb_id": hs_res.atb_id.to_string(),
-                "expires_at": hs_res
-                    .expires_at
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_secs(),
-            })
-            .to_string();
-            let mut res = Response::new(Full::new(Bytes::from(response_json)));
+    match handshake.answer(&body).await {
+        Ok(response) => {
+            let json = serde_json::to_vec(&response).unwrap_or_default();
+            let mut res = Response::new(Full::new(Bytes::from(json)));
             res.headers_mut().insert(
                 "Content-Type",
-                "application/json".parse().expect("Valid header value"),
+                hyper::header::HeaderValue::from_static("application/json"),
             );
             Ok(res)
         }
         Err(e) => {
-            warn!("Handshake failed: {:?}", e);
-            let mut res = Response::new(Full::new(Bytes::from("Forbidden")));
-            *res.status_mut() = StatusCode::FORBIDDEN;
-            Ok(res)
+            warn!("Handshake failed: {e}");
+            Ok(match e {
+                JsonHandshakeError::Invalid(_) => bad_request("Invalid key share"),
+                JsonHandshakeError::Handshake(_) => forbidden("Forbidden"),
+                JsonHandshakeError::Busy => internal_server_error("Failed to register session"),
+            })
         }
     }
 }
@@ -178,25 +117,38 @@ async fn handle_trusted_event(
     registry: Arc<AtbRegistry>,
     router: Arc<IngressRouter>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
-    let atb_id = match req.headers().get("Attest-Base-ID") {
-        Some(v) => String::from_utf8_lossy(v.as_bytes()).to_string(),
-        None => return Ok(bad_request("Missing Attest-Base-ID")),
+    let (parts, body) = req.into_parts();
+    let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+
+    let Some(atb_id) = header("attest-base-id").and_then(|v| v.parse().ok()) else {
+        return Ok(bad_request("Missing or invalid Attest-Base-ID"));
+    };
+    let Some(session) = registry.get(&atb_id) else {
+        return Ok(unauthorized("Session Not Found or Expired"));
     };
 
-    let nonce_str = match req.headers().get("Attest-Nonce") {
-        Some(v) => String::from_utf8_lossy(v.as_bytes()).to_string(),
-        None => return Ok(bad_request("Missing Attest-Nonce")),
-    };
-
-    let nonce: u64 = match nonce_str.parse() {
+    // 1. Check the ticket before reading the body.
+    let authority = parts
+        .uri
+        .authority()
+        .map(|a| a.as_str())
+        .or_else(|| header("host"))
+        .unwrap_or("");
+    let request = match session.accept_ticket(
+        parts.method.as_str(),
+        parts.uri.path(),
+        parts.uri.query(),
+        authority,
+        &parts.headers,
+    ) {
         Ok(n) => n,
-        Err(_) => return Ok(bad_request("Invalid Nonce")),
+        Err(e) => {
+            warn!(base_id = %atb_id, error = %e, "Trusted event refused");
+            return Ok(unauthorized("Invalid Attest-Ticket"));
+        }
     };
 
-    let whole_body = match Limited::new(req.into_body(), MAX_INGRESS_BODY_BYTES)
-        .collect()
-        .await
-    {
+    let whole_body = match Limited::new(body, MAX_INGRESS_BODY_BYTES).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => return Ok(bad_request("Request body too large or unreadable")),
     };
@@ -204,45 +156,15 @@ async fn handle_trusted_event(
         Ok(t) => t,
         Err(_) => return Ok(bad_request("Invalid JSON")),
     };
-
-    let atb_id_parsed = match openhttpa_proto::AtbId::from_str(&atb_id) {
-        Ok(id) => id,
-        Err(_) => return Ok(bad_request("Invalid AtbId format")),
-    };
-
-    // 1. Fetch Session
-    let session = match registry.get(&atb_id_parsed) {
-        Some(s) => s,
-        None => return Ok(unauthorized("Session Not Found or Expired")),
-    };
-
     let ciphertext = match hex::decode(&trr.ciphertext) {
         Ok(c) => c,
         Err(_) => return Ok(bad_request("Invalid Ciphertext Hex")),
     };
 
-    let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-    aad.extend_from_slice(atb_id.as_bytes());
-
-    // 2. Decrypt request payload with AES-256-GCM using the session's client write key/IV.
-    let plaintext = session.with_keys_for_trr(nonce, |keys, _| {
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(&keys.client_write_iv[..12]);
-        for (i, b) in nonce.to_be_bytes().iter().enumerate() {
-            nonce_bytes[4 + i] ^= b;
-        }
-        let aead_key =
-            AeadKey::new(AeadAlgorithm::Aes256Gcm, &keys.client_write_key).map_err(|_| ())?;
-        let mut buf = ciphertext.clone();
-        let pt = aead_key
-            .open_in_place(&AeadNonce(nonce_bytes), &aad, &mut buf)
-            .map_err(|_| ())?;
-        Ok::<Vec<u8>, ()>(pt.to_vec())
-    });
-
-    let plaintext_bytes = match plaintext {
-        Ok(Ok(p)) => p,
-        _ => return Ok(forbidden("Decryption Failed")),
+    // 2. Decrypt the request.
+    let plaintext_bytes = match session.open_request(request, ciphertext) {
+        Ok(p) => p,
+        Err(_) => return Ok(forbidden("Decryption Failed")),
     };
 
     // 3. Dispatch to Event Bus
@@ -254,35 +176,17 @@ async fn handle_trusted_event(
         return Ok(internal_server_error("Event Bus Unavailable"));
     }
 
-    // 4. Encrypt Response with AES-256-GCM using the session's server write key/IV.
-    let response_text = br#"{"status":"dispatched"}"#;
-    let encrypted_resp = session.with_keys_for_trs(|keys, counter| {
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes.copy_from_slice(&keys.server_write_iv[..12]);
-        for (i, b) in counter.to_be_bytes().iter().enumerate() {
-            nonce_bytes[4 + i] ^= b;
-        }
-        let aead_key =
-            AeadKey::new(AeadAlgorithm::Aes256Gcm, &keys.server_write_key).map_err(|_| ())?;
-        let mut buf = response_text.to_vec();
-        aead_key
-            .seal_in_place(&AeadNonce(nonce_bytes), &aad, &mut buf)
-            .map_err(|_| ())?;
-        Ok::<(Vec<u8>, u64), ()>((buf, counter))
+    // 4. Encrypt the response to this request.
+    let (nonce, ciphertext) = match session.seal_response(request, br#"{"status":"logged"}"#) {
+        Ok(v) => v,
+        Err(_) => return Ok(internal_server_error("Response Encryption Failed")),
+    };
+    let resp_json = serde_json::json!({
+        "nonce": nonce,
+        "ciphertext": hex::encode(ciphertext),
     });
 
-    let (resp_ciphertext, resp_nonce) = match encrypted_resp {
-        Ok(Ok(v)) => v,
-        _ => return Ok(internal_server_error("Response Encryption Failed")),
-    };
-
-    let resp_json = format!(
-        r#"{{"ciphertext":"{}","nonce":"{}"}}"#,
-        hex::encode(resp_ciphertext),
-        resp_nonce
-    );
-
-    let mut res = Response::new(Full::new(Bytes::from(resp_json)));
+    let mut res = Response::new(Full::new(Bytes::from(resp_json.to_string())));
     res.headers_mut().insert(
         "Content-Type",
         "application/json".parse().expect("Valid header value"),
@@ -314,47 +218,14 @@ fn internal_server_error(msg: &'static str) -> Response<Full<Bytes>> {
     res
 }
 
-fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
-    let b = hex::decode(s).ok()?;
-    if b.len() == 32 {
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&b);
-        Some(arr)
-    } else {
-        None
-    }
-}
-
-fn decode_hex_48(s: &str) -> Option<[u8; 48]> {
-    let b = hex::decode(s).ok()?;
-    if b.len() == 48 {
-        let mut arr = [0u8; 48];
-        arr.copy_from_slice(&b);
-        Some(arr)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
-    use openhttpa_proto::CipherSuite;
+    use openhttpa_proto::{CipherSuite, ProtocolVersion};
     use tokio::net::TcpListener;
-
-    #[test]
-    fn test_decode_hex() {
-        let h32 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-        assert!(decode_hex_32(h32).is_some());
-        assert!(decode_hex_32("123").is_none());
-
-        let h48 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
-        assert!(decode_hex_48(h48).is_some());
-        assert!(decode_hex_48("123").is_none());
-    }
 
     #[tokio::test]
     async fn test_dispatch_event_mock() {
@@ -413,7 +284,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status().as_u16(), 400); // Bad Request
 
-        // Edge Case 2: Invalid keys length (triggers Forbidden due to unsupported format)
+        // Edge Case 2: Invalid keys length
         let body = serde_json::json!({
             "client_random": hex::encode([1u8; 32]),
             "client_challenge": hex::encode([2u8; 48]),
@@ -427,6 +298,6 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(res2.status().as_u16(), 403); // Forbidden
+        assert_eq!(res2.status().as_u16(), 400);
     }
 }

@@ -752,15 +752,42 @@ Trailers MUST use big-endian encoding for all numeric fields.
 
 Used in TrR (Phase 4) to authenticate the request.
 
-- `nonce`: 8 bytes (big-endian u64).
+- `nonce`: 8 bytes (big-endian u64), the request number. A server accepts it once per session.
 - `mac`: Variable length (based on cipher suite, e.g., 48 bytes for SHA-384).
+
+Every trusted request MUST carry a ticket, including streamed requests and WebSocket upgrades. A
+server MUST verify its `mac` before acting on the request.
 
 ### Attest-Binder (Response Trailer)
 
-Used in TrR (Phase 4) to bind the response to the request.
+Reserved. The associated data of a response binds it to its request ({{message-protection}}), so
+this trailer is not sent.
 
-- `request_nonce`: 8 bytes (big-endian u64, echo of request nonce).
-- `mac`: Variable length.
+## Message Protection {#message-protection}
+
+Message bodies are sealed with the AEAD of the negotiated suite, under the write key of the sender.
+`request` is the request number from `Attest-Ticket`, encoded as 8 big-endian octets.
+
+| Message      | Counter        | Associated data, concatenated                                |
+| ------------ | -------------- | ------------------------------------------------------------ |
+| Request      | `request`      | `"openhttpa:"`, `Attest-Base-ID`                             |
+| Response     | server counter | `"openhttpa:"`, `Attest-Base-ID`, `request`                  |
+| Stream frame | sender counter | `"openhttpa:"`, `Attest-Base-ID`, `request`, `chain`, `last` |
+
+A request body is `{"ciphertext": hex}` and a response body is
+`{"nonce": server counter, "ciphertext": hex}`.
+
+A stream (`application/x-openhttpa-stream`) is a sequence of frames, each a 32-bit big-endian word,
+an 8-octet big-endian counter and the ciphertext. The highest bit of the word is `last`, the other
+31 bits are the length of the ciphertext. `chain` is 48 zero octets for the first frame and
+`SHA-384(chain || ciphertext)` of the previous frame afterwards. In the associated data, `last` is
+one octet, 0 or 1. The final frame, and only that one, MUST have `last` set. A receiver MUST treat a
+stream that stops earlier, or continues after it, as an error.
+
+A WebSocket is opened by a trusted request. Its keys and IVs come from
+`HKDF-SHA384(salt = request, IKM = Master Secret)` with the labels `openhttpa_v2_ws_client_key`,
+`openhttpa_v2_ws_server_key`, `openhttpa_v2_ws_client_iv` and `openhttpa_v2_ws_server_iv`. Frame
+counters start at 1 and MUST be consecutive in each direction.
 
 # Protocol State Machine
 
@@ -889,17 +916,16 @@ Similar to TLS 1.3 early data (Section 8 of {{RFC9846}}), 0-RTT requests do not 
 
 Furthermore, because 0-RTT payloads are susceptible to network-level replays before the server can inject a fresh nonce, the server MUST maintain a sliding-window strike register (replay cache) of all nonces observed across all recently active resumed sessions within the ticket expiry window.
 
-# Agentic Swarms & Multi-Hop Provenance
+# Agent Delegation {#agent-delegation}
 
-Autonomous Agentic Swarms require mutually authenticated, hardware-verified communication channels to perform automated transactions without human oversight. `OpenHTTPA` enables an Attested Agent Mesh (AAM) by maintaining cryptographic provenance across multi-hop agent delegations.
+Agents that delegate work to each other use one mutually attested session per hop. Trust does not
+extend further: an agent that needs assurance about an indirect peer has to attest that peer itself.
 
 ## Attest-Provenance
 
-The `Attest-Provenance` header provides a chain of custody representing all participating agents in a multi-hop request. Each agent in the routing path MUST append its own hardware identity (derived from its TEE quote) to the provenance list before forwarding the request.
-
-- Example: `Attest-Provenance: "agent-a-hash", "agent-b-hash"`
-
-This enables the final receiving service to mathematically verify not only the immediate sender, but the entire chain of trust, ensuring no unverified intermediary altered the request.
+The optional `Attest-Provenance` header lists the agents that handled a request, as a Byte Sequence
+holding JSON. It is meant for tracing. The entries are claims of the sender. They are not signed, and
+a receiver MUST NOT use them for authorization.
 
 # Confidential Oracle Extension
 
@@ -1076,10 +1102,9 @@ of stable hardware identifiers.
 
 ## Provenance Tracking
 
-The `Attest-Provenance` header provides a chain of custody for multi-hop agent delegation.
-While essential for security auditing, this chain reveals the topology of the agent mesh.
-Implementations MUST ensure that provenance data is only transmitted within established
-`OpenHTTPA` sessions to prevent leakage to unauthorized observers.
+The `Attest-Provenance` header reveals the topology of an agent mesh. Like all header fields, it is
+authenticated by the ticket but not encrypted by `OpenHTTPA`. Senders SHOULD omit names and endpoints
+that the receiver does not need.
 
 # Implementation Status
 

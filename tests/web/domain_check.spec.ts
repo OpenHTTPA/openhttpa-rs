@@ -57,8 +57,8 @@ test.describe('Production Domain Verification (openhttpa.org)', () => {
     const origin = await page.evaluate(() => window.location.origin);
     const wsBase = origin.replace('http://', 'ws://').replace('https://', 'wss://');
 
-    // The log should contain a line like "→ WS ws://127.0.0.1:3001/api/ws?atb-id=..."
-    await expect(log).toContainText(new RegExp(`→ WS ${wsBase}/api/ws\\?atb-id=`, 'i'), {
+    // The log should contain a line like "→ WS ws://127.0.0.1:3001/api/ws"
+    await expect(log).toContainText(new RegExp(`→ WS ${wsBase}/api/ws`, 'i'), {
       timeout: 10000,
     });
 

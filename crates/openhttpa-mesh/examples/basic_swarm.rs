@@ -20,7 +20,6 @@ use openhttpa_tee::mock::MockTeeProvider;
 use serde_json::json;
 use sha2::Digest;
 use std::sync::Arc;
-use tracing::info;
 
 /// A simple mock verifier for the example.
 struct ExampleVerifier;
@@ -56,7 +55,7 @@ impl QuoteVerifier for ExampleVerifier {
 /// A mock transport that simulates network communication.
 struct ExampleTransport {
     // Shared state to store session keys for simulation
-    sessions: DashMap<String, openhttpa_crypto::hkdf::SessionKeys>,
+    sessions: DashMap<String, openhttpa_core::session::AttestSession>,
 }
 impl openhttpa_transport::connection::AttestTransport for ExampleTransport {
     fn send(
@@ -173,7 +172,18 @@ impl openhttpa_transport::connection::AttestTransport for ExampleTransport {
                 let keys =
                     openhttpa_crypto::hkdf::SessionKeys::derive(ss.as_bytes(), &transcript_hash)
                         .unwrap();
-                self.sessions.insert(resp_hdrs.base_id.to_string(), keys);
+                self.sessions.insert(
+                    resp_hdrs.base_id.to_string(),
+                    openhttpa_core::session::AttestSession::new(
+                        resp_hdrs.base_id.clone(),
+                        resp_hdrs.cipher_suite,
+                        openhttpa_proto::ProtocolVersion::V2,
+                        keys,
+                        std::time::Instant::now() + std::time::Duration::from_secs(3600),
+                        openhttpa_core::session::ReplayStrategy::default(),
+                        None,
+                    ),
+                );
                 return Ok(openhttpa_transport::connection::TransportResponse {
                     status: http::StatusCode::OK,
                     headers: resp_hdrs.encode(),
@@ -184,10 +194,10 @@ impl openhttpa_transport::connection::AttestTransport for ExampleTransport {
 
             // Mock MCP response with encryption
             let base_id_str = req.headers.get("Attest-Base-ID").unwrap().to_str().unwrap();
-            let keys = self.sessions.get(base_id_str).unwrap();
-
-            let _ticket = openhttpa_headers::decode_attest_ticket(&req.headers).unwrap();
-
+            let session = self.sessions.get(base_id_str).unwrap();
+            let request = openhttpa_headers::decode_attest_ticket(&req.headers)
+                .unwrap()
+                .nonce;
             let plaintext = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
                 "result": { "sum": 42 },
@@ -195,37 +205,14 @@ impl openhttpa_transport::connection::AttestTransport for ExampleTransport {
             }))
             .unwrap();
 
-            // Encrypt with server_write_key
-            let mut nonce_bytes = [0u8; 12];
-            nonce_bytes.copy_from_slice(&keys.server_write_iv);
-            // Note: in a real server, we'd increment our own counter.
-            // For the example, we'll just use a fixed counter for simplicity.
-            let counter = 1u64;
-            let count_bytes = counter.to_be_bytes();
-            for (i, b) in count_bytes.iter().enumerate() {
-                nonce_bytes[4 + i] ^= b;
-            }
-            let aead_nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&nonce_bytes).unwrap();
-
-            let key = openhttpa_crypto::aead::AeadKey::new(
-                openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                &keys.server_write_key,
-            )
-            .unwrap();
-            let mut data = plaintext;
-            let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-            aad.extend_from_slice(base_id_str.as_bytes());
-            info!(nonce = ?hex::encode(aead_nonce.0), counter = counter, aad = ?String::from_utf8_lossy(&aad), "Encrypting response");
-
-            key.seal_in_place(&aead_nonce, &aad, &mut data).unwrap();
-            info!(ciphertext = ?hex::encode(&data), "Encrypted response");
-
+            let (nonce, data) = session.seal_response(request, &plaintext).unwrap();
             Ok(openhttpa_transport::connection::TransportResponse {
                 status: http::StatusCode::OK,
                 headers: http::HeaderMap::new(),
                 body: openhttpa_transport::connection::full_body(
                     serde_json::to_vec(&json!({
-                        "ciphertext": hex::encode(data)
+                        "nonce": nonce,
+                    "ciphertext": hex::encode(data)
                     }))
                     .unwrap(),
                 ),

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::response::Response;
 use axum::routing::{get, post};
 use tokio::net::TcpListener;
 
@@ -23,37 +22,7 @@ use openhttpa_server::middleware::{LocalReplayGuard, Rtt0ResumptionLayer, TrRequ
 use openhttpa_tee::mock::MockTeeProvider;
 use openhttpa_transport::reqwest_adapter::ReqwestTransport;
 
-const SECRET: &[u8] = b"0-rtt protected data";
-
-/// Seal `plaintext` as the server's next TrR response on `session`.
-fn seal_response(session: &OpenHttpaSession, plaintext: &[u8]) -> Response {
-    session
-        .session
-        .with_keys_for_trs(|keys, counter| {
-            let mut nonce = [0u8; 12];
-            nonce.copy_from_slice(&keys.server_write_iv);
-            for (i, b) in counter.to_be_bytes().iter().enumerate() {
-                nonce[4 + i] ^= b;
-            }
-            let nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&nonce).unwrap();
-            let key = openhttpa_crypto::aead::AeadKey::new(
-                openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                &keys.server_write_key,
-            )
-            .unwrap();
-            let mut data = plaintext.to_vec();
-            key.seal_in_place(&nonce, &session.aad, &mut data).unwrap();
-            Response::builder()
-                .status(200)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(
-                    serde_json::to_vec(&serde_json::json!({ "ciphertext": hex::encode(data) }))
-                        .unwrap(),
-                ))
-                .unwrap()
-        })
-        .unwrap()
-}
+const SECRET: &str = "0-rtt protected data";
 
 #[tokio::test]
 async fn rtt0_resumption_round_trip_single_use_and_refusals() {
@@ -83,13 +52,13 @@ async fn rtt0_resumption_round_trip_single_use_and_refusals() {
                     let t = issue
                         .seal_session(&s.session.export_durable(), Duration::from_secs(600))
                         .unwrap();
-                    seal_response(&s, hex::encode(&t.ticket).as_bytes())
+                    s.seal(&hex::encode(&t.ticket))
                 }
             }),
         )
         .route(
             "/data",
-            get(|s: OpenHttpaSession| async move { seal_response(&s, SECRET) }),
+            get(|s: OpenHttpaSession| async move { s.seal(&SECRET) }),
         )
         .route_layer(TrRequestLayer::new(registry.clone()))
         .layer(Rtt0ResumptionLayer::new(
@@ -119,7 +88,7 @@ async fn rtt0_resumption_round_trip_single_use_and_refusals() {
         .await
         .expect("ticket request");
     let ticket = openhttpa_proto::types::SessionTicket {
-        ticket: hex::decode(&ticket_hex).unwrap(),
+        ticket: hex::decode(serde_json::from_slice::<String>(&ticket_hex).unwrap()).unwrap(),
         lifetime: 600,
         cipher_suite: session.state().cipher_suite,
         rtt0_eligible: true,
@@ -130,7 +99,7 @@ async fn rtt0_resumption_round_trip_single_use_and_refusals() {
         .trusted_request_0rtt(&session, &ticket, "GET", "/data", b"{}")
         .await
         .expect("0-RTT request");
-    assert_eq!(body, SECRET);
+    assert_eq!(serde_json::from_slice::<String>(&body).unwrap(), SECRET);
 
     // The same ticket is single-use.
     let replay = client
@@ -154,7 +123,7 @@ async fn rtt0_resumption_round_trip_single_use_and_refusals() {
         .get(format!("http://{addr}/data"))
         .header(
             "attest-ticket-resumption",
-            String::from_utf8(fresh_hex).unwrap(),
+            serde_json::from_slice::<String>(&fresh_hex).unwrap(),
         )
         .header(
             "attest-ticket",
@@ -165,4 +134,27 @@ async fn rtt0_resumption_round_trip_single_use_and_refusals() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Nor can someone who saw the ticket use it up with a salt of their own.
+    let ticket_hex = serde_json::from_slice::<String>(&fresh_hex).unwrap();
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr}/data"))
+        .header("attest-ticket-resumption", &ticket_hex)
+        .header(
+            "attest-ticket",
+            openhttpa_headers::encode_attest_ticket(1, &[0u8; 48], Some([9; 16])),
+        )
+        .header("attest-base-id", session.state().id.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let ticket = openhttpa_proto::types::SessionTicket {
+        ticket: hex::decode(ticket_hex).unwrap(),
+        ..ticket
+    };
+    client
+        .trusted_request_0rtt(&session, &ticket, "GET", "/data", b"{}")
+        .await
+        .expect("the ticket is still good for its owner");
 }

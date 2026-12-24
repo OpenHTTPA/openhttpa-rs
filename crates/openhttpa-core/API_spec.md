@@ -205,12 +205,9 @@ Provides secure encryption and rotation for session resumption tickets (`AtST`).
 
 ### `TicketKey` (Struct)
 
-An encryption key structure implementing monotonic nonce counter serialization.
+The key that protects resumption tickets. Each ticket is sealed under its own key, derived from this one and a random 32-byte salt, so there is no nonce to keep track of across restarts.
 
-- **`generate() -> Self`**: Generates a cryptographically random 32-byte key starting with counter 1.
-- **`from_parts(key: [u8; 32], counter: u64) -> Self`**: Restores a key state.
-- **`to_parts(&self) -> ([u8; 32], u64)`**: Exports key parameters.
-- **`next_nonce(&self) -> u64`**: Safely increments and returns the next nonce counter.
+- **`generate() -> Self`**: Generates a cryptographically random 32-byte key.
 
 ### `TicketEngine` (Struct)
 

@@ -17,57 +17,12 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
 
+#[allow(clippy::result_large_err)]
 async fn echo_handler(
     session: OpenHttpaSession,
     openhttpa_server::extractors::EncryptedJson(payload): openhttpa_server::extractors::EncryptedJson<serde_json::Value>,
-) -> Result<Response, StatusCode> {
-    println!("echo_handler: received request");
-
-    let session_inner = session.session;
-    println!("echo_handler: encrypting response");
-    let plaintext = serde_json::to_vec(&payload).unwrap();
-
-    let base_id = session_inner.state().id;
-    // Encrypt response
-    let res = session_inner
-        .with_keys_for_trs(|keys, counter| {
-            println!("echo_handler: inside with_keys_for_trs");
-            let mut nonce_bytes = [0u8; 12];
-            nonce_bytes.copy_from_slice(&keys.server_write_iv);
-            let count_bytes = counter.to_be_bytes();
-            for (i, b) in count_bytes.iter().enumerate() {
-                nonce_bytes[4 + i] ^= b;
-            }
-            let aead_nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&nonce_bytes).unwrap();
-            let key = openhttpa_crypto::aead::AeadKey::new(
-                openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                &keys.server_write_key,
-            )
-            .unwrap();
-            let mut data = plaintext;
-            println!("echo_handler: sealing");
-            key.seal_in_place(&aead_nonce, &session.aad, &mut data)
-                .unwrap();
-            println!("echo_handler: sealed");
-            let resp_json = serde_json::json!({ "ciphertext": hex::encode(data) });
-            let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
-            let mut resp = Response::builder()
-                .status(200)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(resp_bytes))
-                .unwrap();
-            resp.headers_mut().insert(
-                openhttpa_headers::HDR_ATTEST_BASE_ID.as_str(),
-                axum::http::HeaderValue::from_str(&base_id.to_string()).unwrap(),
-            );
-            println!("echo_handler: returning response");
-            Ok::<Response, ()>(resp)
-        })
-        .unwrap()
-        .unwrap();
-
-    println!("echo_handler: handler done");
-    Ok(res)
+) -> Result<Response, Response> {
+    session.seal(&payload)
 }
 
 #[tokio::test]

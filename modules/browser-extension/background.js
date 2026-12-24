@@ -4,8 +4,6 @@
 import init, {
   openhttpa_initiate_attest,
   openhttpa_derive_session,
-  openhttpa_seal,
-  openhttpa_unseal,
 } from './wasm/openhttpa_wasm.js';
 
 let wasmInitialized = false;
