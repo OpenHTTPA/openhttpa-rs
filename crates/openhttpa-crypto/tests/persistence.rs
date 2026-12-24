@@ -50,3 +50,16 @@ fn test_file_nonce_locking() {
 
     assert_ne!(n1.0, n2.0);
 }
+
+#[test]
+fn a_damaged_or_missing_nonce_file_never_restarts_the_count() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("nonce.bin");
+    let iv: [u8; NONCE_LEN] = rand::random();
+    let seq = FileNonceSequence::new(path.clone()).unwrap();
+    seq.next_nonce(&iv).unwrap();
+    std::fs::write(&path, [0, 0, 0]).unwrap();
+    assert!(seq.next_nonce(&iv).is_err());
+    std::fs::remove_file(&path).unwrap();
+    assert!(seq.next_nonce(&iv).is_err());
+}
