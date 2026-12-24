@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use http_body_util::BodyExt as _;
-use openhttpa_attestation::MockVerifier;
+use openhttpa_attestation::{MockVerifier, QuoteVerifier};
 use openhttpa_client::OpenHttpaClient;
 use openhttpa_client::builder::OpenHttpaClientBuilder;
 use openhttpa_server::extractors::{EncryptedJson, EncryptedStream, LlmError, OpenHttpaSession};
@@ -20,6 +20,7 @@ use openhttpa_server::{
     WsPayload, attested_ws_upgrade,
 };
 use openhttpa_tee::mock::MockTeeProvider;
+use openhttpa_tee::provider::TeeProvider;
 use openhttpa_transport::connection::{
     AttestTransport, SendError, TransportBody, TransportRequest, TransportResponse, full_body,
     full_body_from_stream,
@@ -154,9 +155,28 @@ impl AttestWsHandler for WsEcho {
     }
 }
 
+/// Mock attestation, or this TDX guest's own if `OPENHTTPA_TEST_REAL_TDX` is set.
+fn attestation() -> (Arc<dyn TeeProvider>, Arc<dyn QuoteVerifier>) {
+    #[cfg(feature = "tee-hardware")]
+    if std::env::var_os("OPENHTTPA_TEST_REAL_TDX").is_some() {
+        use openhttpa_attestation::tdx_dcap_verifier::{TdxDcapVerifier, TdxPolicy};
+        use openhttpa_tee::{QuoteRequest, tdx::TdxTeeProvider};
+        let request = QuoteRequest {
+            report_data: [0; 64],
+        };
+        let quote = TdxTeeProvider.generate_quote(&request).expect("TDX quote");
+        let mrtd: [u8; 48] = quote.raw[184..232].try_into().unwrap();
+        let verifier = TdxDcapVerifier::new(TdxPolicy::cloud_host(vec![mrtd]));
+        return (Arc::new(TdxTeeProvider), Arc::new(verifier));
+    }
+    (
+        Arc::new(MockTeeProvider::default()),
+        Arc::new(MockVerifier::default()),
+    )
+}
+
 async fn setup() -> (Arc<OpenHttpaClient>, Arc<Wire>, std::net::SocketAddr) {
-    let tee = Arc::new(MockTeeProvider::default());
-    let verifier = Arc::new(MockVerifier::default());
+    let (tee, verifier) = attestation();
     let executor = Arc::new(openhttpa_core::handshake::AtHsExecutor::with_config(
         vec![],
         vec![openhttpa_proto::ProtocolVersion::V2],
