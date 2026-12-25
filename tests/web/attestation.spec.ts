@@ -15,75 +15,47 @@ test.describe('OpenHTTPA Handshake & Attestation', () => {
     await page.goto('/');
   });
 
-  /**
-   * Scenario: Normal Handshake (TDX Mock)
-   *
-   * Verifies that the client and server can negotiate a PQC cipher suite and
-   * complete the handshake when the server is backed by a TDX TEE.
-   */
-  test('should complete handshake with TDX attestation', async ({ page }) => {
-    // 1. Click 'Connect' or perform action that triggers OpenHTTPA handshake
-    const connectBtn = page.locator('#connect-openhttpa');
-    await expect(connectBtn).toBeVisible();
-    await connectBtn.click();
+  test('completes a handshake and shows the evidence it received', async ({ page, request }) => {
+    const { is_mock: isMock, tee_type: teeType } = await (await request.get('/api/status')).json();
+    await page.locator('#btn-wasm').click();
+    await expect(page.locator('#wasm-status')).toHaveText('Session ready', { timeout: 30000 });
+    await expect(page.locator('#session-status')).toHaveText('Connected');
+    await expect(page.locator('#tee-type')).toHaveText(process.env.EXPECTED_TEE_TYPE || teeType);
 
-    // 2. Wait for session to be established
-    const status = page.locator('#session-status');
-    await expect(status).toHaveText('Connected', { timeout: 30000 });
-
-    // 3. Verify that the TEE type is displayed as tdx
-    const teeType = page.locator('#tee-type');
-    await expect(teeType).not.toBeEmpty({ timeout: 15000 });
-    const expectedTee = process.env.EXPECTED_TEE_TYPE || 'tdx';
-    await expect(teeType).toHaveText(expectedTee);
-
-    // 4. Verify that the attestation status marker is present
-    const quoteStatus = page.locator('#attestation-status');
-    await expect(quoteStatus).toBeVisible({ timeout: 10000 });
-    await expect(quoteStatus).toHaveText('Verified');
-
-    // 5. Inspect the quote details (simulated)
-    const quoteLocator = page.locator('#raw-quote');
-    await expect(quoteLocator).not.toBeEmpty({ timeout: 10000 });
-    const quoteHex = await quoteLocator.textContent();
-    expect(quoteHex?.length).toBeGreaterThan(0);
+    // This page cannot check a quote, so it must never call one verified.
+    await expect(page.locator('#attestation-status')).toHaveText(
+      isMock ? 'Evidence is simulated' : 'Evidence not checked by this page',
+    );
+    await page.getByText('Raw evidence').click();
+    await expect(page.locator('.raw-quote').first()).toBeVisible();
   });
 
-  /**
-   * Scenario: Multi-TEE Attestation (Composite CPU+GPU)
-   *
-   * Verifies that the client can handle multiple quotes in a single handshake
-   * (e.g. host TDX + NVIDIA H100).
-   */
-  test('should handle composite CPU+GPU attestation', async ({ page }) => {
-    await page.locator('#connect-composite').click({ force: true });
-
-    const status = page.locator('#session-status');
-    await expect(status).toHaveText('Connected', { timeout: 30000 });
-
-    // Verify multiple quotes are displayed
-    const quoteList = page.locator('.attest-quote-marker');
-    await expect(quoteList).toHaveCount(2);
-
-    const types = await quoteList.allTextContents();
-    const expectedTee = process.env.EXPECTED_TEE_TYPE || 'tdx';
-    expect(types).toContain(expectedTee);
-    expect(types).toContain('nvidia_gpu');
+  test('shows every quote of a composite CPU+GPU bundle', async ({ page }) => {
+    const answer = page.waitForResponse('**/api/attest');
+    await page.locator('#btn-wasm').click();
+    const { quotes } = await (await answer).json();
+    expect(quotes.length).toBeGreaterThan(0);
+    await expect(page.locator('.raw-quote')).toHaveText(quotes);
   });
 
-  /**
-   * Scenario: Attestation Failure
-   *
-   * Verifies that the client correctly handles a server that fails to provide
-   * valid attestation evidence (e.g. simulated driver failure).
-   */
-  test('should reject connection when attestation fails', async ({ page }) => {
-    // This requires the server to be in a failed state
-    await page.locator('#connect-failed-tee').click({ force: true });
+  test('reports a server that cannot produce evidence', async ({ page }) => {
+    await page.route('**/api/attest', (route) =>
+      route.fulfill({ status: 500, json: { error: 'TEE hardware driver error' } }),
+    );
+    await page.locator('#btn-wasm').click();
+    await expect(page.locator('#session-error')).toContainText('TEE hardware driver error');
+    await expect(page.locator('#session-proof')).toBeHidden();
+  });
 
-    const errorAlert = page.locator('#test-alert-error');
-    await errorAlert.waitFor({ state: 'visible', timeout: 15000 });
-    await expect(errorAlert).toBeVisible();
-    await expect(errorAlert).toContainText('TEE hardware driver error');
+  test('refuses a handshake whose transcript was changed on the way', async ({ page }) => {
+    await page.route('**/api/attest', async (route) => {
+      const response = await route.fetch();
+      const answer = await response.json();
+      answer.server_random = '00'.repeat(32);
+      await route.fulfill({ response, json: answer });
+    });
+    await page.locator('#btn-wasm').click();
+    await expect(page.locator('#session-error')).toContainText('transcript mismatch');
+    await expect(page.locator('#session-proof')).toBeHidden();
   });
 });

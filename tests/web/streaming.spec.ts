@@ -46,11 +46,11 @@ test.describe('Confidential Streaming Chat', () => {
     await page.fill('#stream-chat-input', testMessage);
 
     console.log('Sending streaming request...');
-    await page.click('text=Send Streaming Request');
+    await page.click('text=Stream reply');
 
     // 3. Verify protocol log indicates streaming start
     const log = page.locator('#plog');
-    await expect(log).toContainText(/POST \/api\/chat \(streaming\)/i);
+    await expect(log).toContainText(/POST \/api\/chat/i);
 
     // 4. Verify output is being populated incrementally
     const output = page.locator('#stream-chat-output');
@@ -62,15 +62,13 @@ test.describe('Confidential Streaming Chat', () => {
 
     console.log('Streaming tokens received and decrypted.');
 
-    // 5. Verify metrics log shows cumulative hash validation for multiple chunks
-    const metrics = page.locator('#stream-metrics');
-    // We expect at least 9 chunks (tokens)
-    const chunkLogs = metrics.locator('div.le2');
-    await expect(chunkLogs).toHaveCount(9, { timeout: 20000 });
-    await expect(metrics).toContainText(/Decrypted token chunk \(hash: [0-9a-f]{16}…\)/i);
-
-    // 6. Verify final completion marker
+    // 5. Verify final completion marker
     await expect(log).toContainText(/Streaming complete/i, { timeout: 25000 });
+
+    // 6. Neither the lengths nor the number of frames say anything about the tokens
+    const frames = await page.locator('#stream-metrics .frame span:last-child').allTextContents();
+    expect(new Set(frames)).toEqual(new Set(['2076 B']));
+    expect(frames.length % 20).toBe(0);
     console.log('E2E Streaming test PASSED.');
   });
 
@@ -78,7 +76,7 @@ test.describe('Confidential Streaming Chat', () => {
     // Bypass handshake, try to chat directly
     await page.fill('#stream-chat-input', 'Auto-handshake test');
 
-    await page.click('text=Send Streaming Request');
+    await page.click('text=Stream reply');
 
     const log = page.locator('#plog');
     // Verify auto-handshake started
@@ -90,7 +88,7 @@ test.describe('Confidential Streaming Chat', () => {
     await expect(page.locator('#wasm-status')).toContainText(/Session ready/i, { timeout: 30000 });
 
     // Verify streaming successful
-    await expect(log).toContainText(/POST \/api\/chat \(streaming\)/i);
+    await expect(log).toContainText(/POST \/api\/chat/i);
     await expect(page.locator('#stream-chat-output')).toContainText('Confidential', {
       timeout: 20000,
     });

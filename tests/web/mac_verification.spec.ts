@@ -45,7 +45,7 @@ declare global {
       ): string;
       openhttpa_unseal(base_id: string, request: bigint, nonce: bigint, ciphertext: string): string;
     };
-    WASM_SESSION: { base_id: string; transcript_hash: string } | null;
+    WASM_SESSION: { base_id: string } | null;
   }
 }
 
@@ -55,6 +55,13 @@ declare global {
 async function doHandshake(page: Page) {
   await page.click('#btn-wasm');
   await expect(page.locator('#wasm-status')).toContainText('Session ready', { timeout: 15000 });
+  // The page keeps its session private. Importing the module again gives the
+  // same instance, so these tests act on the page's own session.
+  await page.evaluate(async () => {
+    const url = '/wasm/openhttpa_wasm.js';
+    window.wasmModule = await import(url);
+    window.WASM_SESSION = { base_id: document.getElementById('sp-baseid')!.textContent! };
+  });
 }
 
 // ─── Test suite ───────────────────────────────────────────────────────────────

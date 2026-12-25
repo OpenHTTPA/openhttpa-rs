@@ -67,7 +67,7 @@ test.describe('Attested Agent Mesh (AAM)', () => {
     // 4. Wait for the final success message in the logs
     const swarmLog = page.locator('#swarm-log');
     try {
-      await expect(swarmLog).toContainText(/Swarm simulation complete/i, { timeout: 60000 });
+      await expect(page.locator('#swarm-progress-text')).toHaveText('100%', { timeout: 60000 });
     } catch (e) {
       console.log('SWARM LOG CONTENT ON TIMEOUT:', await swarmLog.innerText());
       throw e;
@@ -80,16 +80,12 @@ test.describe('Attested Agent Mesh (AAM)', () => {
     const agentCount = page.locator('#swarm-agent-count');
     await expect(agentCount).toHaveText('10');
 
-    const attestStatus = page.locator('#swarm-attest-status');
-    await expect(attestStatus).toHaveText('Verified');
-
     const fullLogText = await swarmLog.innerText();
     console.log('FINAL SWARM LOG TEXT:', fullLogText);
 
-    expect(fullLogText).toContain('TEE verified');
     expect(fullLogText).toContain('Handshake successful');
-    expect(fullLogText).toContain('Mutual attestation verified');
-    expect(fullLogText).toContain('Confidential tunnel established');
+    // The demo has no hardware, and must say so.
+    expect(fullLogText).toContain('Evidence accepted (simulated');
 
     await assertNoSwarmErrors(page);
     await assertNoProtocolErrors(page);
@@ -136,16 +132,15 @@ test.describe('Attested Agent Mesh (AAM)', () => {
     // 4. Check first node details
     const firstNode = nodes.first();
     await expect(firstNode.locator('.prov-agent-name')).toBeVisible();
-    await expect(firstNode.locator('.prov-quote-status')).toContainText('Verified TEE Quote');
+    await expect(firstNode.locator('.prov-quote-status')).toHaveText('Simulated quote');
 
     // 5. Verify all nodes have quotes (since it's a TEE mesh)
     for (let i = 0; i < count; i++) {
       const node = nodes.nth(i);
-      await expect(node.locator('.prov-quote-status')).toContainText('Verified TEE Quote');
+      await expect(node.locator('.prov-quote-status')).toHaveText('Simulated quote');
     }
 
     // 6. Click a node to verify detail behavior (if applicable)
-    // In index.html, clicking a node might show details or just be visual.
     // Let's verify it has the expected CSS classes.
     await expect(firstNode).toHaveClass(/prov-node/);
   });
@@ -153,7 +148,7 @@ test.describe('Attested Agent Mesh (AAM)', () => {
   test('MPC submission updates logs and displays results', async ({ page }) => {
     await page.fill('#mcp-args', '{"value": 10}');
     await page.selectOption('#mcp-tool', 'secure_sum');
-    await page.click('button:has-text("Execute Confidential Tool")');
+    await page.click('button:has-text("Call tool")');
 
     const plog = page.locator('#plog');
     await expect(plog).toContainText('Session ready', { timeout: 10000 });
@@ -161,6 +156,6 @@ test.describe('Attested Agent Mesh (AAM)', () => {
 
     const status = page.locator('#mcp-status');
     await expect(status).toBeVisible();
-    await expect(status).toContainText('Success');
+    await expect(status).toContainText('secure_sum answered');
   });
 });

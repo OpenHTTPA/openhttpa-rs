@@ -36,7 +36,7 @@ test.describe('Attested WebSocket Demo', () => {
     page,
   }) => {
     // 1. Navigate to WebSocket section
-    await page.click('a[href="#websocket"]');
+    await page.locator('#websocket').scrollIntoViewIfNeeded();
     await expect(page.locator('#websocket h2')).toContainText('Attested WebSockets');
 
     // 2. Click Connect (triggers AtHS then WS upgrade)
@@ -92,7 +92,7 @@ test.describe('Attested WebSocket Demo', () => {
 
     for (const p of [page1, page2]) {
       await p.goto('/');
-      await p.click('a[href="#websocket"]');
+      await p.locator('#websocket').scrollIntoViewIfNeeded();
       await p.click('#btn-ws-connect');
       await expect(p.locator('#ws-status-text')).toHaveText(/Connected \(Secure\)/i, {
         timeout: 30000,
@@ -116,7 +116,7 @@ test.describe('Attested WebSocket Demo', () => {
   });
 
   test('reconnection: same page can disconnect and reconnect securely', async ({ page }) => {
-    await page.click('a[href="#websocket"]');
+    await page.locator('#websocket').scrollIntoViewIfNeeded();
 
     // First connection
     await page.click('#btn-ws-connect');
@@ -144,7 +144,7 @@ test.describe('Attested WebSocket Demo', () => {
   });
 
   test('edge case: large payload (64KB)', async ({ page }) => {
-    await page.click('a[href="#websocket"]');
+    await page.locator('#websocket').scrollIntoViewIfNeeded();
     await page.click('#btn-ws-connect');
     await expect(page.locator('#ws-status-text')).toHaveText(/Connected \(Secure\)/i, {
       timeout: 30000,
@@ -164,7 +164,7 @@ test.describe('Attested WebSocket Demo', () => {
   });
 
   test('edge case: binary frames', async ({ page }) => {
-    await page.click('a[href="#websocket"]');
+    await page.locator('#websocket').scrollIntoViewIfNeeded();
     await page.click('#btn-ws-connect');
     await expect(page.locator('#ws-status-text')).toHaveText(/Connected \(Secure\)/i, {
       timeout: 30000,
@@ -183,7 +183,7 @@ test.describe('Attested WebSocket Demo', () => {
 
   test('edge case: invalid session rejection', async ({ page }) => {
     await page.goto('/');
-    await page.click('a[href="#websocket"]');
+    await page.locator('#websocket').scrollIntoViewIfNeeded();
 
     // A session id alone, or a ticket for an unknown session, must not connect.
     const outcomes = await page.evaluate(async () => {
@@ -205,7 +205,7 @@ test.describe('Attested WebSocket Demo', () => {
   });
 
   test('edge case: rapid reconnection', async ({ page }) => {
-    await page.click('a[href="#websocket"]');
+    await page.locator('#websocket').scrollIntoViewIfNeeded();
 
     // Rapidly click Connect/Reconnect 15 times
     for (let i = 0; i < 15; i++) {
@@ -227,7 +227,7 @@ test.describe('Attested WebSocket Demo', () => {
   });
 
   test('edge case: manual disconnect and reconnect', async ({ page }) => {
-    await page.click('a[href="#websocket"]');
+    await page.locator('#websocket').scrollIntoViewIfNeeded();
 
     // Connect
     await page.click('#btn-ws-connect');
@@ -255,7 +255,7 @@ test.describe('Attested WebSocket Demo', () => {
 
     for (const p of [page1, page2]) {
       await p.goto('/');
-      await p.click('a[href="#websocket"]');
+      await p.locator('#websocket').scrollIntoViewIfNeeded();
       await p.click('#btn-ws-connect');
       await expect(p.locator('#ws-status-text')).toHaveText(/Connected \(Secure\)/i, {
         timeout: 30000,

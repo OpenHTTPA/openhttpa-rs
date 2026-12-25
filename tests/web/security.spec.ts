@@ -31,35 +31,22 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.describe('Security & Formal Verification UI', () => {
-  test('has Mathematical Assurance section linked in navbar', async ({ page }) => {
+  test('links the assurance section in the navbar', async ({ page }) => {
     const navLink = page.locator('nav a[href="#formal-verification"]');
     await expect(navLink).toBeVisible();
-    await expect(navLink).toHaveText('Mathematical Assurance');
-
-    // Clicking should scroll to the section
     await navLink.click();
-    const section = page.locator('#formal-verification');
-    await expect(section).toBeVisible();
-    await expect(section.locator('h2')).toContainText('Mathematical Assurance');
+    await expect(page.locator('#formal-verification h2')).toBeInViewport();
   });
 
-  test('displays verified status for formal proofs', async ({ page }) => {
-    const section = page.locator('#formal-verification');
+  test('claims only what the formal models established', async ({ page }) => {
+    const row = (name: string) =>
+      page.locator('#formal-verification .ledger > div').filter({ hasText: name });
 
-    // Check ProVerif Card
-    const proVerifCard = section.locator('.dcard').filter({ hasText: 'ProVerif Proof' });
-    await expect(proVerifCard).toBeVisible();
-    await expect(proVerifCard.locator('span')).toHaveText('Verified');
-
-    // Check Tamarin Card
-    const tamarinCard = section.locator('.dcard').filter({ hasText: 'Tamarin Prover' });
-    await expect(tamarinCard).toBeVisible();
-    await expect(tamarinCard.locator('span')).toHaveText('Verified');
-
-    // Check Audit Report link
-    const auditLink = section.locator('a:has-text("View Formal Models")');
-    await expect(auditLink).toBeVisible();
-    await expect(auditLink).toHaveAttribute('href', /.*github.com.*formal/);
+    await expect(row('ProVerif').locator('.tag')).toHaveText('Proven');
+    // The results are in formal/TAMARIN.md.
+    await expect(row('Tamarin').locator('.tag')).toHaveText('Verified');
+    await expect(row('FIPS 140-3').locator('.tag')).toHaveText('Not validated');
+    await expect(row('ProVerif').locator('a')).toHaveAttribute('href', /formal\/PROVERIF\.md$/);
   });
 
   test('handshake section explains SIGMA-I and Hybrid KEM', async ({ page }) => {
@@ -79,7 +66,7 @@ test.describe('Edge Cases & Resiliency', () => {
   test('handles WebSocket manual disconnect and reconnect', async ({ page }) => {
     // 1. Enter MPC details to get a session
     await page.fill('#mcp-args', '{"test": 123}');
-    const mcpBtn = page.locator('button:has-text("Execute Confidential Tool")');
+    const mcpBtn = page.locator('button:has-text("Call tool")');
     await expect(mcpBtn).toBeEnabled();
     await mcpBtn.click();
 
@@ -116,11 +103,10 @@ test.describe('Edge Cases & Resiliency', () => {
 
   test('prevents submission with empty payload', async ({ page }) => {
     await page.fill('#mcp-args', '');
-    const btn = page.locator('button:has-text("Execute Confidential Tool")');
+    const btn = page.locator('button:has-text("Call tool")');
     await btn.click();
 
     const plog = page.locator('#plog');
-    // In index.html: logA(ts() + '<span class="le">✗ Payload is empty</span>');
     await expect(plog).toContainText(/empty/i, { timeout: 5000 });
   });
 
@@ -135,7 +121,7 @@ test.describe('Edge Cases & Resiliency', () => {
     });
 
     await page.fill('#mcp-args', '{"test": 123}');
-    await page.click('button:has-text("Execute Confidential Tool")');
+    await page.click('button:has-text("Call tool")');
 
     const plog = page.locator('#plog');
     await expect(plog).toContainText('Attestation verification failed', { timeout: 30000 });

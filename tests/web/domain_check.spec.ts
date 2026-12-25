@@ -73,9 +73,9 @@ test.describe('Production Domain Verification (openhttpa.org)', () => {
     await expect(page.locator('#wasm-status')).toContainText(/Session ready/i, { timeout: 15000 });
 
     await page.selectOption('#mcp-tool', 'tools/list');
-    await page.click('text=Execute Confidential Tool');
+    await page.click('text=Call tool');
 
-    await expect(page.locator('#mcp-res-panel')).toHaveClass(/vis/, { timeout: 10000 });
-    await expect(page.locator('#mcp-status')).toHaveText(/✓ Success/i);
+    await expect(page.locator('#mcp-res-panel')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('#mcp-status')).toHaveText(/✓ .+ answered/i);
   });
 });
