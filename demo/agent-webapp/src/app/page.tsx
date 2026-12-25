@@ -2,6 +2,13 @@
 
 import { useState } from 'react';
 
+type Attestation = {
+  simulated: boolean;
+  quotes: { quoteType: string; rawBase64: string; quddBase64: string }[];
+};
+
+const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
 export default function Home() {
   const [agentPayload, setAgentPayload] = useState('');
   const [e2ePayload, setE2ePayload] = useState('');
@@ -15,7 +22,7 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
 
   const [hasTeeQuote, setHasTeeQuote] = useState(false);
-  const [teeQuote, setTeeQuote] = useState<any>(null);
+  const [teeQuote, setTeeQuote] = useState<Attestation | null>(null);
 
   const [clarification, setClarification] = useState<{
     messageId: string;
@@ -56,13 +63,13 @@ export default function Home() {
       });
 
       const result = await response.json();
-      const attestation = result.data?.getAgentAttestation;
+      const attestation: Attestation | undefined = result.data?.getAgentAttestation;
 
       if (attestation) {
         setTeeQuote(attestation);
         // This page has no verifier. Never present a quote as verified.
         setHasTeeQuote(true);
-        const types = attestation.quotes.map((q: any) => q.quoteType.toUpperCase()).join(' + ');
+        const types = attestation.quotes.map((q) => q.quoteType.toUpperCase()).join(' + ');
         addLog(
           attestation.simulated
             ? `Received a simulated ${types} quote. It proves nothing about the server.`
@@ -73,8 +80,8 @@ export default function Home() {
         addLog(`Error: ${result.errors?.[0]?.message ?? 'no attestation in the response'}`);
         setLoading(false);
       }
-    } catch (err: any) {
-      addLog(`Error: ${err.message}`);
+    } catch (err) {
+      addLog(`Error: ${errorMessage(err)}`);
       setLoading(false);
     }
   };
@@ -143,8 +150,8 @@ export default function Home() {
       } else {
         addLog(`Error: Unexpected response format.`);
       }
-    } catch (err: any) {
-      addLog(`Error: ${err.message}`);
+    } catch (err) {
+      addLog(`Error: ${errorMessage(err)}`);
     } finally {
       setLoading(false);
     }
@@ -208,8 +215,8 @@ export default function Home() {
       } else if (data?.clarifyingQuestions) {
         addLog(`Still ambiguous! Server asked: ${data.clarifyingQuestions[0]}`);
       }
-    } catch (err: any) {
-      addLog(`Error: ${err.message}`);
+    } catch (err) {
+      addLog(`Error: ${errorMessage(err)}`);
     } finally {
       setLoading(false);
     }
@@ -299,7 +306,7 @@ export default function Home() {
                   This page did not check it. A real client must verify it before sending anything
                   sensitive.
                 </p>
-                {teeQuote?.quotes.map((q: any) => (
+                {teeQuote?.quotes.map((q) => (
                   <div
                     key={q.quoteType}
                     className="bg-slate-950 p-3 rounded font-mono text-xs text-emerald-400 overflow-hidden text-ellipsis whitespace-nowrap"

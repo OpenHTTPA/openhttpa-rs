@@ -397,6 +397,10 @@ is still allowed (for unauthenticated modes).
 
 ### Fixed
 
+- `npm run lint` works again in `demo/agent-webapp`. It called `next lint`, which Next.js 16 removed, and
+  typescript-eslint does not support TypeScript 7, so the demo is back on TypeScript 6.0.
+- `es-toolkit`, `semver`, `minimatch` and `typescript-eslint` move to versions without known advisories. They
+  are build and lint tools only.
 - **The Java and .NET bindings build and have working tests (AUD-30).** Their tests, examples and README used a
   constructor argument that neither class has, and the .NET project could not be compiled.
 - MCP `tools/list` returns `inputSchema`, as MCP specifies, instead of `input_schema`.
