@@ -75,6 +75,10 @@ mod tests {
     // ── new_with_client ──────────────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn test_new_with_client_sets_agent_id() {
         let client = openhttpa_client::OpenHttpaClient::builder()
             .server_uri("http://127.0.0.1:9999".parse().unwrap())

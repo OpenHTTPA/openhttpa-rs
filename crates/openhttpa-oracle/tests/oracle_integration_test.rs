@@ -8,6 +8,10 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds block loopback addresses"
+)]
 async fn test_oracle_fetch_and_prove_mock() {
     // 1. Start a mock server
     let mock_server = MockServer::start().await;

@@ -32,29 +32,32 @@ impl ZkVerifier {
         #[cfg(all(not(feature = "zk"), not(debug_assertions)))]
         {
             let _ = (receipt, expected_transcript);
-            return Err(ZkError::Verification(
+            Err(ZkError::Verification(
                 "ZK cryptographic verification requires the 'zk' feature in release builds; \
                  refusing to accept unverified receipt"
                     .to_owned(),
-            ));
+            ))
         }
 
         // 2. Extract and verify the journaled statement.
-        let output = crate::prover::ZkProver::extract_output(receipt)?;
+        #[cfg(any(feature = "zk", debug_assertions))]
+        {
+            let output = crate::prover::ZkProver::extract_output(receipt)?;
 
-        if !output.is_valid {
-            return Err(ZkError::Verification(
-                "guest program did not verify a TEE quote".to_owned(),
-            ));
+            if !output.is_valid {
+                return Err(ZkError::Verification(
+                    "guest program did not verify a TEE quote".to_owned(),
+                ));
+            }
+
+            if &output.transcript_hash != expected_transcript {
+                return Err(ZkError::Verification(
+                    "transcript hash mismatch in ZK proof".to_owned(),
+                ));
+            }
+
+            Ok(output)
         }
-
-        if &output.transcript_hash != expected_transcript {
-            return Err(ZkError::Verification(
-                "transcript hash mismatch in ZK proof".to_owned(),
-            ));
-        }
-
-        Ok(output)
     }
 }
 
@@ -78,7 +81,19 @@ mod tests {
 
     /// What the real guest commits today: the binding holds, no quote verified.
     #[cfg(not(feature = "zk"))]
+    #[cfg(all(not(feature = "zk"), not(debug_assertions)))]
     #[test]
+    fn release_build_without_zk_rejects_a_valid_receipt() {
+        let transcript = [0x5a; 48];
+        let err = ZkVerifier::verify(&prove_oracle(transcript), &transcript).unwrap_err();
+        assert!(err.to_string().contains("requires the 'zk' feature"));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(any(feature = "zk", debug_assertions)),
+        ignore = "release builds need the zk feature to verify"
+    )]
     fn verify_rejects_a_receipt_without_a_verified_quote() {
         let transcript = [0xdeu8; 48];
         let mut receipt = prove_oracle(transcript);
@@ -91,6 +106,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(any(feature = "zk", debug_assertions)),
+        ignore = "release builds need the zk feature to verify"
+    )]
     fn verify_succeeds_with_matching_transcript() {
         let transcript = [0xdeu8; 48];
         let receipt = prove_oracle(transcript);
@@ -101,6 +120,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(any(feature = "zk", debug_assertions)),
+        ignore = "release builds need the zk feature to verify"
+    )]
     fn verify_fails_on_transcript_mismatch() {
         let proof_transcript = [0x01u8; 48];
         let check_transcript = [0x02u8; 48]; // Different!
@@ -118,6 +141,10 @@ mod tests {
 
     #[cfg(not(feature = "zk"))]
     #[test]
+    #[cfg_attr(
+        not(any(feature = "zk", debug_assertions)),
+        ignore = "release builds need the zk feature to verify"
+    )]
     fn verify_fails_on_corrupted_journal() {
         // Create a receipt with garbage journal bytes
         let bad_receipt = Receipt {
@@ -136,6 +163,10 @@ mod tests {
 
     #[cfg(not(feature = "zk"))]
     #[test]
+    #[cfg_attr(
+        not(any(feature = "zk", debug_assertions)),
+        ignore = "release builds need the zk feature to verify"
+    )]
     fn verify_fails_safely_on_parsing_bomb() {
         // Create a massive garbage journal to ensure postcard or memory doesn't panic
         let bad_receipt = Receipt {

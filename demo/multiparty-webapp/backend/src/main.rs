@@ -996,6 +996,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     async fn health_check() {
         let app = make_app().await;
         let response = app
@@ -1013,6 +1017,10 @@ mod tests {
     /// The mock is relabelled as TDX for the composite view. The UI shows
     /// "Hardware Verified" unless `is_mock` is still reported.
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     async fn mock_tee_is_never_reported_as_hardware() {
         let app = make_app().await;
         let response = app
@@ -1032,6 +1040,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     async fn submit_and_result() {
         // SAFETY: single-threaded test context.
         unsafe { std::env::set_var("OPENHTTPA_ALLOW_MOCK_HARDWARE", "1") };
@@ -1134,6 +1146,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     async fn answers_need_a_ticket_and_belong_to_one_request() {
         // SAFETY: single-threaded test context.
         unsafe { std::env::set_var("OPENHTTPA_ALLOW_MOCK_HARDWARE", "1") };
@@ -1225,6 +1241,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     async fn test_mcp_tool_execution() {
         // SAFETY: single-threaded test context.
         unsafe { std::env::set_var("OPENHTTPA_ALLOW_MOCK_HARDWARE", "1") };
@@ -1324,6 +1344,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     async fn test_oracle_fetch_endpoint() {
         // SAFETY: single-threaded test context.
         unsafe { std::env::set_var("OPENHTTPA_ALLOW_MOCK_HARDWARE", "1") };

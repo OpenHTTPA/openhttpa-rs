@@ -88,6 +88,10 @@ impl AttestTransport for DummyTransport {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn test_composite_attestation_full_handshake() {
     // 1. Setup Composite TeeProvider (mock CPU TEE + mock NVIDIA GPU)
     let tdx_provider = Arc::new(MockTeeProvider::default());

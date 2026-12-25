@@ -80,6 +80,10 @@ mod tests {
     /// On a machine with a TEE this checks its real quotes, elsewhere that there
     /// are none. In both cases nothing simulated may appear without the opt-in.
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn nothing_is_simulated_unless_asked_for() {
         temp_env::with_var(ENV_ALLOW_MOCK_HARDWARE, None::<&str>, || {
             if let Ok(attestation) = attest("nonce") {

@@ -83,6 +83,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn client_builder_default_construction() {
         // Verify builder chain constructs without panic.
         let _client = OpenHttpaClient::builder()
@@ -94,6 +98,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn client_strict_attestation_setter() {
         let client = OpenHttpaClient::builder()
             .server_uri("http://127.0.0.1:8080".parse().unwrap())

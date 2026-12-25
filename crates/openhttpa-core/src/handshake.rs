@@ -818,7 +818,7 @@ impl AtHsExecutor {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use openhttpa_attestation::{EatClaims, SimplePolicy, VerificationResult};
+    use openhttpa_attestation::VerificationResult;
 
     fn setup_client() -> (ClientKeyShare, [u8; 32], [u8; 48]) {
         let client_random = [1u8; 32];
@@ -1142,9 +1142,11 @@ mod tests {
         assert!(ticker.await.unwrap() + std::time::Duration::from_millis(200) < done);
     }
 
+    // Release builds have no `MockVerifier::new`.
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn policy_measurement_mismatch_fails() {
-        use openhttpa_attestation::MockVerifier;
+        use openhttpa_attestation::{EatClaims, MockVerifier, SimplePolicy};
         use openhttpa_tee::mock::MockTeeProvider;
         use openhttpa_tee::provider::{QuoteRequest, TeeProvider};
         use sha2::{Digest, Sha384};

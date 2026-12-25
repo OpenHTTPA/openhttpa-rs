@@ -389,6 +389,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn server_handshake_roundtrip() {
         let ctx = openhttpa_ctx_new();
         let client_random = std::array::from_fn::<u8, 32, _>(|i| (i % 255) as u8);
@@ -416,6 +420,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn server_decrypt_encrypt_roundtrip() {
         let ctx = openhttpa_ctx_new(); // 1. Handshake
         let client_random = std::array::from_fn::<u8, 32, _>(|i| (i % 255) as u8);

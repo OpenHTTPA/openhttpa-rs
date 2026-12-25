@@ -177,6 +177,10 @@ impl AttestTransport for MockTransport {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn test_mcp_e2e_flow() {
     let server = OpenHttpaMcpServer::new();
     let _ = server.add_tool(Box::new(MockTool)).await;
@@ -210,6 +214,10 @@ async fn test_mcp_e2e_flow() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn test_a2a_mutual_attestation_flow() {
     let executor = Arc::new(AtHsExecutor::with_config(
         vec![openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384],
@@ -253,6 +261,10 @@ async fn test_a2a_mutual_attestation_flow() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn test_agent_router_session_persistence() {
     let executor = Arc::new(AtHsExecutor::with_config(
         vec![openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384],
@@ -287,6 +299,10 @@ async fn test_agent_router_session_persistence() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn test_agent_router_broadcast() {
     let executor = Arc::new(AtHsExecutor::with_config(
         vec![openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384],

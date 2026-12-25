@@ -523,6 +523,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse unsigned manifests"
+    )]
     async fn accepts_mock_quote_with_manifest() {
         let mut fed = FederatedVerifier::new();
         fed.add_vendor_verifier(TeeClass::Mock, Box::new(MockVerifier::default()));
@@ -537,6 +541,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse unsigned manifests"
+    )]
     async fn rejects_unregistered_vendor() {
         let mut fed = FederatedVerifier::new();
         // Register TDX but send a Mock quote.
@@ -571,6 +579,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse unsigned manifests"
+    )]
     async fn rejects_quote_not_in_manifest() {
         let mut fed = FederatedVerifier::new();
         fed.add_vendor_verifier(TeeClass::Mock, Box::new(MockVerifier::default()));
@@ -587,6 +599,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse unsigned manifests"
+    )]
     async fn accepts_composite_bundle_all_in_manifest() {
         let mut fed = FederatedVerifier::new();
         fed.add_vendor_verifier(TeeClass::Mock, Box::new(MockVerifier::default()));
@@ -604,6 +620,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse unsigned manifests"
+    )]
     async fn rejects_expired_manifest() {
         let mut fed = FederatedVerifier::new();
         fed.add_vendor_verifier(TeeClass::Mock, Box::new(MockVerifier::default()));
@@ -641,6 +661,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse unsigned manifests"
+    )]
     async fn an_older_manifest_never_replaces_a_newer_one() {
         let fed = FederatedVerifier::new();
         let issued = |at| FederationManifest {
@@ -669,6 +693,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse unsigned manifests"
+    )]
     async fn an_unknown_debug_status_counts_as_debug() {
         let fed = FederatedVerifier::new();
         fed.set_manifest(wildcard_manifest(TeeClass::IntelTdx, false))

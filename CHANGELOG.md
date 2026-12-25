@@ -397,6 +397,11 @@ is still allowed (for unauthenticated modes).
 
 ### Fixed
 
+- `openhttpa-zk` and `openhttpa-oracle` build in release mode with warnings denied, which the Node, Go and
+  Python binding checks need.
+- The `basic_swarm` example completes its handshake again. It still hashed the old transcript.
+- `make test-release` runs. Tests that need simulated hardware, unsigned manifests, loopback addresses or the
+  `zk` feature are skipped in release builds, which refuse all of these, and still run in debug builds.
 - `npm run lint` works again in `demo/agent-webapp`. It called `next lint`, which Next.js 16 removed, and
   typescript-eslint does not support TypeScript 7, so the demo is back on TypeScript 6.0.
 - `es-toolkit`, `semver`, `minimatch` and `typescript-eslint` move to versions without known advisories. They

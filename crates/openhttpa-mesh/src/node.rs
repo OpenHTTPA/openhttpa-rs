@@ -328,7 +328,8 @@ impl Drop for AgentNode {
     }
 }
 
-#[cfg(test)]
+// Release builds have no `MockVerifier::new`.
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
     use crate::{policy::RegoPolicyEngine, registry::MockRegistry};

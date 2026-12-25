@@ -9,7 +9,6 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use openhttpa_attestation::MockVerifier;
 use openhttpa_core::handshake::AtHsExecutor;
 use openhttpa_oracle::{OracleNode, OracleRequest};
 use openhttpa_proto::ProtocolVersion;
@@ -121,7 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(debug_assertions)]
     let verifier: Option<Arc<dyn openhttpa_attestation::QuoteVerifier>> =
-        Some(Arc::new(MockVerifier::default()));
+        Some(Arc::new(openhttpa_attestation::MockVerifier::default()));
     #[cfg(not(debug_assertions))]
     let verifier: Option<Arc<dyn openhttpa_attestation::QuoteVerifier>> = None;
 

@@ -455,6 +455,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds block loopback addresses"
+    )]
     fn ssrf_allows_127_0_0_1_for_local_tests() {
         // The explicit loopback 127.0.0.1 passes SSRF check so local tests
         // can use HTTP; the scheme check is handled separately by the caller.

@@ -245,6 +245,10 @@ async fn read_all(b: TransportBody) -> Result<Vec<u8>, String> {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn a_withheld_response_cannot_answer_a_later_request() {
     let (client, wire, _) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -266,6 +270,10 @@ async fn a_withheld_response_cannot_answer_a_later_request() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn concurrent_requests_each_get_their_own_answer() {
     let (client, _, _) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -285,6 +293,10 @@ async fn concurrent_requests_each_get_their_own_answer() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn streams_of_many_chunks_work_and_leave_the_session_usable() {
     let (client, _, _) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -300,6 +312,10 @@ async fn streams_of_many_chunks_work_and_leave_the_session_usable() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn a_stream_cut_at_a_frame_boundary_is_an_error() {
     let (client, wire, _) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -320,6 +336,10 @@ async fn a_stream_cut_at_a_frame_boundary_is_an_error() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn a_streamed_request_cannot_be_redirected() {
     let (client, wire, _) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -331,6 +351,10 @@ async fn a_streamed_request_cannot_be_redirected() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn a_session_id_alone_opens_nothing_and_requests_do_not_replay() {
     let (client, _, addr) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -470,6 +494,10 @@ mod ws_client {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn a_websocket_opens_only_with_its_own_unused_ticket() {
     let (client, _, addr) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -503,6 +531,10 @@ async fn a_websocket_opens_only_with_its_own_unused_ticket() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn a_dropped_websocket_frame_ends_the_connection() {
     let (client, _, addr) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -517,6 +549,10 @@ async fn a_dropped_websocket_frame_ends_the_connection() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn browsers_send_the_ticket_as_a_subprotocol() {
     let (client, _, addr) = setup().await;
     let s = client.attest_handshake().await.unwrap();
@@ -544,6 +580,10 @@ async fn an_absurd_session_lifetime_is_an_error_not_a_panic() {
 /// What the network sees of a WebSocket must not depend on how many messages the
 /// server sends or when they are ready.
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn websocket_frames_do_not_show_the_messages() {
     let (client, _, addr) = setup().await;
     let s = client.attest_handshake().await.unwrap();

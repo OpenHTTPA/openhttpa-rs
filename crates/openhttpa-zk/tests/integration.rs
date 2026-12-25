@@ -8,6 +8,10 @@ mod tests {
     use openhttpa_zk::verifier::ZkVerifier;
 
     #[test]
+    #[cfg_attr(
+        not(any(feature = "zk", debug_assertions)),
+        ignore = "release builds need the zk feature to verify"
+    )]
     fn test_zk_roundtrip() {
         let transcript_hash = [0x42u8; 48];
         let mut report_data = [0u8; 64];
@@ -36,6 +40,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(any(feature = "zk", debug_assertions)),
+        ignore = "release builds need the zk feature to verify"
+    )]
     fn test_zk_vai_provenance() {
         let transcript_hash = [0x42u8; 48];
         let model_id = [0x11u8; 32];
@@ -81,6 +89,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(any(feature = "zk", debug_assertions)),
+        ignore = "release builds need the zk feature to verify"
+    )]
     fn test_zk_dcap_compression() {
         let transcript_hash = [0x99u8; 48];
         let mut report_data = [0u8; 64];

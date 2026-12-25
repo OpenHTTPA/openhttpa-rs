@@ -563,6 +563,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     async fn client_builds_and_chats() {
         let h_client = openhttpa_client::OpenHttpaClient::builder()
             .server_uri("http://127.0.0.1:8080".parse().unwrap())

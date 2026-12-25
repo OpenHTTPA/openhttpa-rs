@@ -25,6 +25,10 @@ use openhttpa_transport::reqwest_adapter::ReqwestTransport;
 const SECRET: &str = "0-rtt protected data";
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn rtt0_resumption_round_trip_single_use_and_refusals() {
     let tee = Arc::new(MockTeeProvider::default());
     let verifier = Arc::new(MockVerifier::default());

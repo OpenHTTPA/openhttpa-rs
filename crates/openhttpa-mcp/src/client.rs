@@ -130,6 +130,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn new_with_valid_url_succeeds() {
         let result = OpenHttpaMcpClient::new_with_verifier(
             "http://127.0.0.1:8080",
@@ -139,6 +143,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn new_from_client_constructs() {
         let client = openhttpa_client::OpenHttpaClient::builder()
             .server_uri("http://127.0.0.1:8080".parse().unwrap())

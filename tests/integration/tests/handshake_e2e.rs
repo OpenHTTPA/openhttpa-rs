@@ -26,11 +26,19 @@ async fn echo_handler(
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn test_full_handshake_flow_e2e() {
     full_handshake_flow(openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384).await;
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn test_full_handshake_flow_p384_mlkem1024_e2e() {
     full_handshake_flow(openhttpa_proto::CipherSuite::P384MlKem1024Aes256GcmSha384).await;
 }
@@ -246,6 +254,10 @@ impl openhttpa_transport::AttestTransport for RecordingTransport {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds refuse simulated hardware"
+)]
 async fn test_replay_attack_prevention_e2e() {
     let tee_provider = Arc::new(MockTeeProvider::default());
     let verifier = Arc::new(MockVerifier::default());

@@ -376,12 +376,20 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn test_builder_default() {
         let builder = OpenHttpaServerBuilder::default();
         let _router = builder.build();
     }
 
     #[test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "release builds refuse simulated hardware"
+    )]
     fn test_builder_with_options() {
         let builder = OpenHttpaServerBuilder::new()
             .with_atb_ttl(Duration::from_secs(1234))
