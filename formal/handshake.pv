@@ -15,9 +15,10 @@
  * stops reaching acceptance fails verification instead of passing.
  *
  * Protocol (one AtHS, then TrR, then a resumption ticket and a 0-RTT flight):
- *   C -> S : cr, ch, X = g^x, ek                       (+ client quote, mutual)
+ *   C -> S : cr, ch, X = g^x, ek, offer                (+ client quote, mutual)
  *   S      : y, ss fresh; ct = Encaps(ek; ss)
- *            T   = H(cr, ch, X, ek, sr, Y, ct, suite, version)
+ *            T   = H(cr, ch, X, ek, sr, Y, ct, suite, version, H(offer))
+ *            where suite is the server's choice from the offer      (ADR-009)
  *            IKM = combine(X^y, ss)              (hybrid X25519 + ML-KEM-768)
  *   S -> C : sr, Y, ct,
  *            quote = ECDSA_hw(meas_server, H(srv_prefix, T))     (TEE quote)
@@ -81,7 +82,8 @@ const l_c2s: bitstring [data].
 const l_s2c: bitstring [data].
 const l_res: bitstring [data].
 const l_mac: bitstring [data].
-const suite: bitstring [data].
+const suite_pq: bitstring [data].
+const suite_classical: bitstring [data].
 (* AEAD nonces are iv XOR counter, computed by each side (never sent):
    modelled as the per-direction counters ctr1, ctr2, ... *)
 const ctr1: nonce [data].
@@ -124,6 +126,7 @@ event client_started(nonce).
 event server_accepts_client(nonce).
 event server_sent(bitstring).
 event client_accepts(bitstring).
+event client_negotiated(bitstring, bitstring).               (* T, suite *)
 event client_sent(bitstring, nonce, bitstring, bitstring).   (* T, n, AHL, m *)
 event server_recv(bitstring, nonce, bitstring, bitstring).
 event server_resp(bitstring, nonce, bitstring).              (* T, n, m *)
@@ -150,6 +153,11 @@ query attacker(ws_secret) phase 1.
 
 (* Server authentication to the client (injective agreement on T). *)
 query T: bitstring; inj-event(client_accepts(T)) ==> inj-event(server_sent(T)).
+
+(* No downgrade (ADR-009). Every client here offers both suites and the server
+   prefers the post-quantum one, so no client may end up on the classical one,
+   whatever happens to the offer on the way. *)
+query T: bitstring; event(client_negotiated(T, suite_classical)).
 
 (* A request is accepted only with the number, method, path and query it was
    sent with; a response only as the answer to the request it was made for. *)
@@ -187,13 +195,15 @@ let client(sk_hw: skey, pk_hw: pkey, pk_id: pkey) =
     let ek = kempk_of(dk) in
     event client_started(cr);
     let cquote = sign(sk_hw, (meas_client, H((cli_prefix, H((cr, ch, X, ek)))))) in
-    out(c, (cr, ch, X, ek, cquote));
-    in(c, (sr: nonce, Y: G, ct: bitstring, quote: bitstring, sig: bitstring));
-    let T = H((cr, ch, X, ek, sr, Y, ct, suite, version)) in
+    let offer = (suite_pq, suite_classical) in
+    out(c, (cr, ch, X, ek, offer, cquote));
+    in(c, (suite: bitstring, sr: nonce, Y: G, ct: bitstring, quote: bitstring, sig: bitstring));
+    let T = H((cr, ch, X, ek, sr, Y, ct, suite, version, H(offer))) in
     if checksign(pk_hw, quote) = (meas_server, H((srv_prefix, T))) then
     if checksign(pk_id, sig) = (ctx_hs_server, T) then
     let ikm = combine(exp(Y, x), decaps(dk, ct)) in
     event client_accepts(T);
+    event client_negotiated(T, suite);
     event sanity_client_accepts;
     let kc = kdf(ikm, l_c2s, T) in
     let ks = kdf(ikm, l_s2c, T) in
@@ -233,16 +243,17 @@ let client(sk_hw: skey, pk_hw: pkey, pk_id: pkey) =
     (phase 1; out(c, x)).
 
 let server(sk_hw: skey, pk_hw: pkey, sk_id: skey, k_tek: key) =
-    in(c, (cr: nonce, ch: nonce, X: G, ek: kempk, cquote: bitstring));
+    in(c, (cr: nonce, ch: nonce, X: G, ek: kempk, offer: bitstring, cquote: bitstring));
     if checksign(pk_hw, cquote) = (meas_client, H((cli_prefix, H((cr, ch, X, ek))))) then
     event server_accepts_client(cr);
+    let suite = (if offer = (suite_pq, suite_classical) then suite_pq else suite_classical) in
     new sr: nonce; new y: exponent; new ss: key;
     let Y = exp(g, y) in
     let ct = encaps(ek, ss) in
-    let T = H((cr, ch, X, ek, sr, Y, ct, suite, version)) in
+    let T = H((cr, ch, X, ek, sr, Y, ct, suite, version, H(offer))) in
     let ikm = combine(exp(X, y), ss) in
     event server_sent(T);
-    out(c, (sr, Y, ct,
+    out(c, (suite, sr, Y, ct,
             sign(sk_hw, (meas_server, H((srv_prefix, T)))),
             sign(sk_id, (ctx_hs_server, T))));
     let kc = kdf(ikm, l_c2s, T) in

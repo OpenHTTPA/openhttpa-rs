@@ -44,6 +44,7 @@ ticket key is not revealed (0-RTT has no forward secrecy w.r.t. it, as in TLS
 | `attacker(resp_secret) phase 1`                                                                                                       | not derivable ✅ |
 | `attacker(rtt0_secret) phase 1`                                                                                                       | not derivable ✅ |
 | `inj-event(client_accepts(T)) ==> inj-event(server_sent(T))`                                                                          | true ✅          |
+| `event(client_negotiated(T, suite_classical))`, with the attacker free to change the offer (ADR-009)                                  | unreachable ✅   |
 | `attacker(stream_secret) phase 1`, `attacker(ws_secret) phase 1`                                                                      | not derivable ✅ |
 | `event(server_recv(T,n,ahl,m)) ==> event(client_sent(T,n,ahl,m))`                                                                     | true ✅          |
 | `event(client_recv(T,n,m)) ==> event(server_resp(T,n,m))`                                                                             | true ✅          |
@@ -63,11 +64,10 @@ ticket MAC makes the `server_recv` query fail.
 **Not claimed.** At-most-once acceptance of a 0-RTT ticket or a request number
 (single use is enforced by the replay guard). AES-GCM nonce reuse: the model's
 AEAD is ideal, so it can't show what separate WebSocket keys prevent.
-Cipher-suite downgrade (former FV-01) is not modelled as a query. The server
-negotiates two hybrid suites (X25519 + ML-KEM-768 and P-384 + ML-KEM-1024, both
-with AES-256-GCM); the model abstracts either as one ideal hybrid KEM. The
-selected suite is in `T`, and a client offers exactly one suite and rejects any
-other answer (VV-06).
+The two hybrid suites (X25519 + ML-KEM-768 and P-384 + ML-KEM-1024) are one
+ideal hybrid KEM in the model. Downgrade (former FV-01) is a query since
+ADR-009: a client offers a strong and a weak suite, and the attacker may change
+the offer. Without the offer in `T`, ProVerif finds the attack.
 
 ## `replay_guard.pv`
 

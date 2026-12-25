@@ -2,43 +2,48 @@
 
 Run with `make formal-tamarin` (`tamarin-prover --prove formal/handshake.spthy`).
 
-## Status (VV-07 — 2026-12-09)
+## Status
 
-**Re-run on 2026-12-22: inconclusive.** Each of the six lemmas was run alone
-with Tamarin 1.12.0 and Maude 3.5.1 (`--prove=<lemma> --heuristic=s`, 4 cores,
-14 GB). All six reached the 25-minute limit without a result: none was verified
-and none was falsified. A longer run, or helper lemmas, is still needed.
+**All six lemmas are verified** (2026-12-24, Tamarin 1.12.0, Maude 3.5.1, about 6 seconds).
 
-**Results remain pending.** The previous version of this report listed lemma
-names that do not exist in `handshake.spthy` and its step counts could not be
-reproduced. The 2026-12-09 audit also found two lemma statements that did not
-mean what their names claim (see the header of the lemma block in the model):
+| Lemma                       | Result   | Steps |
+| --------------------------- | -------- | ----- |
+| `Executability`             | verified | 16    |
+| `Session_Key_Secrecy`       | verified | 11    |
+| `Perfect_Forward_Secrecy`   | verified | 11    |
+| `Server_Authentication`     | verified | 8     |
+| `Client_Authentication_KCI` | verified | 15    |
+| `Injective_Agreement`       | verified | 19    |
 
-- `Perfect_Forward_Secrecy` tolerated identity reveals _after_ acceptance,
-  making it weaker than secrecy; it now tolerates only reveals _before_
-  acceptance (the standard PFS statement).
-- `Mutual_Authentication` asserted that two accepting peers imply no key was
-  ever revealed, which is false; it is replaced by `Server_Authentication` and
-  `Client_Authentication_KCI` (agreement unless the peer's key was revealed
-  beforehand, with the acceptor's own key free to be compromised).
-- `Injective_Agreement` now allows for an earlier reveal of the client key,
-  without which the lemma is false.
+Until this date every lemma ran out of time. The model used a second Diffie-Hellman exchange in place of
+ML-KEM. That was not what ML-KEM does, and it made the proof search explode. ML-KEM is now modelled as a KEM:
+the server picks a secret and encapsulates it to the client's key.
 
-Tamarin was not available in the audit environment, so these lemmas have not
-yet been re-proven. **Audit disposition (2026-12-09, accepted by the
-maintainer):** ProVerif is the proof of record for the handshake, TrR and
-0-RTT; this Tamarin model is secondary and stays pending until
-`make formal-tamarin` is run and its results are recorded here. Until a run is recorded here, rely on the ProVerif results
-in [PROVERIF.md](PROVERIF.md), which cover the same handshake (and TrR and 0-RTT)
-under a stronger adversary.
+`Executability` was also too weak. It now requires a run in which both sides accept the same key and no
+identity key was revealed.
+
+To check that the lemmas can fail, the model was broken on purpose:
+
+| Change                                               | Falsified                                                                 |
+| ---------------------------------------------------- | ------------------------------------------------------------------------- |
+| Client does not check the server's signature         | `Session_Key_Secrecy`, `Perfect_Forward_Secrecy`, `Server_Authentication` |
+| Server does not check the client's signature         | `Client_Authentication_KCI`, `Injective_Agreement`                        |
+| Server signs the client's random, not the transcript | `Session_Key_Secrecy`, `Perfect_Forward_Secrecy`, `Server_Authentication` |
+
+This covers the mutual handshake. Resumption, 0-RTT, responses, streams, negotiation and an attacker with a
+quantum computer are covered in [PROVERIF.md](PROVERIF.md) only.
 
 ## Lemmas
 
 | Lemma                       | Kind         | Statement                                                                          |
 | --------------------------- | ------------ | ---------------------------------------------------------------------------------- |
-| `Executability`             | exists-trace | a server can accept                                                                |
+| `Executability`             | exists-trace | both sides accept the same key, with no key revealed                               |
 | `Session_Key_Secrecy`       | all-traces   | `k` secret unless some identity key is revealed                                    |
 | `Perfect_Forward_Secrecy`   | all-traces   | `k` secret unless an identity key was revealed before acceptance                   |
 | `Server_Authentication`     | all-traces   | client acceptance ⇒ matching server hello, unless server key revealed earlier      |
 | `Client_Authentication_KCI` | all-traces   | server acceptance ⇒ matching client acceptance, unless client key revealed earlier |
 | `Injective_Agreement`       | all-traces   | one distinct earlier client acceptance per server acceptance                       |
+
+**Negotiation (ADR-009, reviewed 2026-12-24).** The model has one constant, `'params'`, for the suite and
+version, so it says nothing about negotiation. The offer that ADR-009 adds to the transcript would be
+another constant here. Downgrade is covered in ProVerif only.

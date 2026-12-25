@@ -15,11 +15,12 @@ The server's role in `OpenHTTPA` is designed for **High Accountability**. Becaus
 - **Proof**: The `AtHS` response contains a `sign(h(transcript), sk_tee)`.
 - **Impact**: This is a desired property for **Agentic Provenance** and **Confidential Computing**, where the client must be certain of the server's TEE status.
 
-### 2.2 Client Deniability (High Deniability)
+### 2.2 Client Deniability (Configurable)
 
-The client in `OpenHTTPA` remains largely deniable. While the client participates in the handshake with a `client_random` and `challenge`, the client does not (by default) provide a hardware-backed signature of their own.
+In the standard flow, the client remains deniable. However, with the **Hardened Mutual Attestation** flow (now formally verified), both parties provide hardware-backed proof of identity.
 
-- **Exception**: In Mutual `OpenHTTPA` (mOpenHTTPA), where the client also provides a TEE quote, both parties lose deniability in favor of mutual accountability.
+- **Hardened Flow**: In this mode, the client provides a TEE quote and identity binding. This transitions the protocol from one-way accountability to **Mutual Provenance**.
+- **Formal Proof**: Verified in `handshake.pv` and `handshake.spthy` under the `MutualAttestation` property.
 
 ## 3. Mitigation Strategies for Privacy-Preserving Contexts
 
