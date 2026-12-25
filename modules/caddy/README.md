@@ -37,26 +37,14 @@ Add the `openhttpa` directive to your `Caddyfile`. Ensure you register the direc
         strict_attestation true
     }
 
-    handle /api/attest {
-        openhttpa {
-            mode handshake
-        }
-    }
-
     reverse_proxy backend:8080
 }
 ```
 
 ## Directives
 
-### `openhttpa` (Site Block)
+### `openhttpa`
 
-Configures global `OpenHTTPA` settings for the site.
+Answers handshakes on `POST /api/attest`, opens sealed requests for the handlers after it, and seals their responses.
 
-- `strict_attestation <bool>`: If true, non-attested requests will be rejected.
-
-### `openhttpa` (Handler)
-
-Used within a `handle` or `route` block to process handshakes.
-
-- `mode handshake`: Enables the attestation handshake responder.
+- `strict_attestation <bool>`: refuse every other request with `401`. Without it, plain requests reach the backend too, and the backend can't tell the two apart.

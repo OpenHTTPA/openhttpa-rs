@@ -202,16 +202,9 @@ distinct parties may submit in a single demo instance.
 
 ### `GET /api/result`
 
-Return the aggregated sum with a TEE attestation quote.
-
-```bash
-curl http://127.0.0.1:3001/api/result | jq
-# {
-#   "sum": 60,
-#   "party_count": 3,
-#   "attestation_quote": "MOCK_QUOTE_v1|..."
-# }
-```
+Return the aggregated sum. The request needs an `Attest-Ticket` from an attested
+session, and the answer is encrypted for that request, so use the page's **Get
+result** button or a client SDK rather than plain `curl`.
 
 ---
 

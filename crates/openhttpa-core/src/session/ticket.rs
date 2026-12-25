@@ -12,117 +12,67 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::session::DurableSessionState;
 use openhttpa_crypto::aead::{AeadAlgorithm, AeadError, AeadKey, AeadNonce, NONCE_LEN};
+use openhttpa_crypto::hkdf::HkdfExpander;
 use openhttpa_proto::types::SessionTicket;
 use tracing::{info, instrument, warn};
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// The server-side key used to seal and unseal resumption tickets.
+const SALT_LEN: usize = 32;
+const TICKET_LABEL: &[u8] = b"openhttpa session ticket v2";
+
+/// The server-side key that seals resumption tickets.
 ///
-/// Addresses SEC-01 (Nonce-Reuse Risk) by using a monotonic counter.
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+/// Every ticket is encrypted under a key of its own, derived from this one and
+/// a random salt. There is no nonce counter to keep, so restarting from an
+/// older key file, or sharing the key between servers, can't repeat a nonce.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct TicketKey {
     pub key: [u8; 32],
-    #[serde(with = "atomic_u64_serde")]
-    #[zeroize(skip)]
-    counter: AtomicU64,
-}
-
-mod atomic_u64_serde {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    pub fn serialize<S>(val: &AtomicU64, s: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serde::Serialize::serialize(&val.load(Ordering::SeqCst), s)
-    }
-
-    pub fn deserialize<'de, D>(d: D) -> Result<AtomicU64, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let val: u64 = serde::Deserialize::deserialize(d)?;
-        Ok(AtomicU64::new(val))
-    }
-}
-
-impl Clone for TicketKey {
-    fn clone(&self) -> Self {
-        Self {
-            key: self.key,
-            counter: AtomicU64::new(self.counter.load(Ordering::SeqCst)),
-        }
-    }
 }
 
 impl TicketKey {
-    /// Create a `TicketKey` from existing bytes and counter.
-    #[must_use]
-    pub const fn from_parts(key: [u8; 32], counter: u64) -> Self {
-        Self {
-            key,
-            counter: AtomicU64::new(counter),
-        }
-    }
-
-    /// Export the key and current counter.
-    pub fn to_parts(&self) -> ([u8; 32], u64) {
-        (self.key, self.counter.load(Ordering::SeqCst))
-    }
-
-    /// Generate a new random ticket encryption key with a fresh counter.
+    /// Generate a random key.
     ///
     /// # Panics
     /// Panics if the system entropy source fails.
     #[must_use]
     pub fn generate() -> Self {
-        let mut key = [0u8; 32];
-        let rng = openhttpa_crypto::rand::SystemRandom::new();
-        openhttpa_crypto::rand::SecureRandom::fill(&rng, &mut key).expect("entropy failure");
-        Self {
-            key,
-            counter: AtomicU64::new(1),
-        }
+        Self { key: random() }
     }
 
-    /// Increment and return the next nonce counter, failing closed on overflow
-    /// so a `TicketKey` can never wrap past `u64::MAX` back to `0`.
-    ///
-    /// # Errors
-    /// Returns [`AeadError`] if the counter is exhausted.
-    pub fn try_next_nonce(&self) -> Result<u64, AeadError> {
-        loop {
-            let current = self.counter.load(Ordering::SeqCst);
-            if current == u64::MAX {
-                return Err(AeadError::IoError(
-                    "ticket nonce counter exhausted; rotate TicketKey".to_owned(),
-                ));
-            }
-            if self
-                .counter
-                .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return Ok(current);
-            }
-        }
+    fn ticket_key(&self, salt: &[u8]) -> Result<AeadKey, AeadError> {
+        let key = HkdfExpander::extract_sha384(salt, &self.key)
+            .and_then(|hkdf| hkdf.expand(TICKET_LABEL, 32))
+            .map_err(|_| AeadError::KeyConstruction)?;
+        AeadKey::new(AeadAlgorithm::Aes256Gcm, key.as_bytes())
     }
 
-    /// Increment and return the next nonce counter.
-    ///
-    /// # Panics
-    /// Panics if the 64-bit nonce counter is exhausted (use [`Self::try_next_nonce`]
-    /// for fallible handling).
-    pub fn next_nonce(&self) -> u64 {
-        self.try_next_nonce()
-            .expect("TicketKey nonce counter exhausted; rotate key before issuing new tickets")
+    fn open(&self, ticket: &[u8]) -> Result<DurableSessionState, AeadError> {
+        let (salt, ciphertext) = ticket
+            .split_at_checked(SALT_LEN)
+            .ok_or(AeadError::OpenFailed)?;
+        let mut data = Zeroizing::new(ciphertext.to_vec());
+        let plaintext =
+            self.ticket_key(salt)?
+                .open_in_place(&TICKET_NONCE, TICKET_LABEL, &mut data)?;
+        postcard::from_bytes(plaintext)
+            .map_err(|e| AeadError::IoError(format!("ticket deserialisation failed: {e}")))
     }
+}
+
+/// Fixed: the key is used for one ticket only.
+const TICKET_NONCE: AeadNonce = AeadNonce([0; NONCE_LEN]);
+
+fn random() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    let rng = openhttpa_crypto::rand::SystemRandom::new();
+    openhttpa_crypto::rand::SecureRandom::fill(&rng, &mut bytes).expect("entropy failure");
+    bytes
 }
 
 /// Orchestrates the lifecycle of resumption tickets with rotation support.
@@ -130,7 +80,9 @@ impl TicketKey {
 /// Addresses SEC-03 (Ticket Key Rotation).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TicketEngine {
+    #[serde(alias = "current")]
     current_key: TicketKey,
+    #[serde(alias = "previous")]
     previous_key: Option<TicketKey>,
 }
 
@@ -142,20 +94,6 @@ impl TicketEngine {
             current_key: key,
             previous_key: None,
         }
-    }
-
-    /// Create an engine from serialized parts.
-    #[must_use]
-    pub const fn from_parts(current: TicketKey, previous: Option<TicketKey>) -> Self {
-        Self {
-            current_key: current,
-            previous_key: previous,
-        }
-    }
-
-    /// Export the engine state.
-    pub fn to_parts(&self) -> (TicketKey, Option<TicketKey>) {
-        (self.current_key.clone(), self.previous_key.clone())
     }
 
     /// Save the engine state to a file atomically with strict permissions.
@@ -206,7 +144,7 @@ impl TicketEngine {
     pub fn rotate(&mut self) {
         self.previous_key = Some(self.current_key.clone());
         self.current_key = TicketKey::generate();
-        info!("TicketKey rotated: current counter reset to 1");
+        info!("TicketKey rotated");
     }
 
     /// Seal a session into an opaque `SessionTicket`.
@@ -224,18 +162,13 @@ impl TicketEngine {
                 .map_err(|e| AeadError::IoError(format!("ticket serialisation failed: {e}")))?,
         );
 
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        let counter = self.current_key.try_next_nonce()?;
-        nonce_bytes[4..].copy_from_slice(&counter.to_be_bytes());
-        let nonce = AeadNonce(nonce_bytes);
-
-        let key = AeadKey::new(AeadAlgorithm::Aes256Gcm, &self.current_key.key)?;
-        key.seal_in_place(&nonce, &[], &mut data)?;
-
-        // Combine nonce + ciphertext for the opaque blob
-        let mut ticket_blob = Vec::with_capacity(NONCE_LEN + data.len());
-        ticket_blob.extend_from_slice(&nonce_bytes);
-        ticket_blob.extend_from_slice(&data);
+        let salt = random();
+        self.current_key.ticket_key(&salt)?.seal_in_place(
+            &TICKET_NONCE,
+            TICKET_LABEL,
+            &mut data,
+        )?;
+        let ticket_blob = [&salt[..], &data].concat();
 
         Ok(SessionTicket {
             ticket: ticket_blob,
@@ -251,32 +184,9 @@ impl TicketEngine {
     /// Returns [`AeadError`] if decryption or deserialisation fails.
     #[instrument(skip_all)]
     pub fn unseal_session(&self, ticket: &[u8]) -> Result<DurableSessionState, AeadError> {
-        if ticket.len() < NONCE_LEN {
-            return Err(AeadError::IoError("ticket too short".to_owned()));
-        }
-
-        let (nonce_raw, ciphertext) = ticket.split_at(NONCE_LEN);
-        let nonce = AeadNonce::from_slice(nonce_raw)?;
-
-        // Attempt unseal with current key
-        let mut data = Zeroizing::new(ciphertext.to_vec());
-        let key = AeadKey::new(AeadAlgorithm::Aes256Gcm, &self.current_key.key)?;
-        let state: DurableSessionState = match key.open_in_place(&nonce, &[], &mut data) {
-            Ok(pt) => postcard::from_bytes(pt)
-                .map_err(|e| AeadError::IoError(format!("ticket deserialisation failed: {e}")))?,
-            Err(_) => {
-                // Fallback to previous key if available
-                if let Some(prev) = &self.previous_key {
-                    let mut data = Zeroizing::new(ciphertext.to_vec());
-                    let key = AeadKey::new(AeadAlgorithm::Aes256Gcm, &prev.key)?;
-                    let pt = key.open_in_place(&nonce, &[], &mut data)?;
-                    postcard::from_bytes(pt).map_err(|e| {
-                        AeadError::IoError(format!("ticket deserialisation failed: {e}"))
-                    })?
-                } else {
-                    return Err(AeadError::OpenFailed);
-                }
-            }
+        let state = match (self.current_key.open(ticket), &self.previous_key) {
+            (Err(_), Some(previous)) => previous.open(ticket)?,
+            (state, _) => state?,
         };
 
         // Verify expiry
@@ -376,10 +286,17 @@ mod tests {
         // Load
         let loaded = TicketEngine::load_from_file(&path).unwrap();
         assert_eq!(loaded.current_key.key, engine.current_key.key);
-        assert_eq!(
-            loaded.current_key.counter.load(Ordering::SeqCst),
-            engine.current_key.counter.load(Ordering::SeqCst)
-        );
+
+        // Restarting from a saved key must not repeat a key and nonce, which
+        // would show in equal ciphertexts of equal sessions.
+        let state = mock_state();
+        let seal = |e: &TicketEngine| {
+            let t = e.seal_session(&state, Duration::from_secs(60)).unwrap();
+            t.ticket
+        };
+        let (a, b) = (seal(&engine), seal(&loaded));
+        assert_ne!(a[SALT_LEN..], b[SALT_LEN..]);
+        assert_eq!(engine.unseal_session(&b).unwrap().id, state.id);
 
         std::fs::remove_file(path).ok();
     }

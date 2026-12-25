@@ -18,7 +18,7 @@ pub use aws_lc_rs::aead::NONCE_LEN;
 use aws_lc_rs::aead::{self, Aad, BoundKey, LessSafeKey, Nonce, SealingKey, UnboundKey};
 use fd_lock::RwLock as FdRwLock;
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use thiserror::Error;
@@ -266,7 +266,9 @@ impl FileNonceSequence {
         file.seek(SeekFrom::Start(0))?;
         match file.read_exact(&mut buf) {
             Ok(()) => Ok(u64::from_be_bytes(buf)),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(1),
+            // Only a new file is empty. Anything else was damaged, and starting
+            // over would repeat nonces.
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof && file.metadata()?.len() == 0 => Ok(1),
             Err(e) => Err(e),
         }
     }
@@ -285,11 +287,10 @@ impl NonceSequence for FileNonceSequence {
             .mutex
             .lock()
             .map_err(|_| BoundAeadError::Aead(AeadError::IoError("Mutex poisoned".into())))?;
+        // Created by `new`. If it is gone now, so is the count.
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
             .open(&self.path)
             .map_err(|e| AeadError::IoError(e.to_string()))?;
 

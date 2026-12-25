@@ -120,7 +120,7 @@ graph TD
 ### T-07: Cryptographic Denial of Service (Crypto DoS)
 
 - **Description**: $\mathcal{A}$ floods the endpoint with forged initiation requests (`AtHS`), forcing expensive ML-KEM encapsulations and ML-DSA signature verifications, leading to compute resource exhaustion.
-- **Mitigation**: **Stateless Preflight & Proof-of-Work**. `OpenHTTPA` uses a lightweight `Preflight` phase with anti-replay cookies and monotonic counters before committing heavy cryptographic resources.
+- **Mitigation**: **Stateless preflight and rate limits**. A server can require a challenge from a cheap `Preflight` before it does any key exchange, and can limit requests per client. There is no proof-of-work.
 
 ### T-08: Key Compromise Impersonation (KCI)
 

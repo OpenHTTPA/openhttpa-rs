@@ -33,7 +33,7 @@ The `Attest-Provenance` header reveals the sequence of agents that have handled 
 | Risk ID  | Threat Actor     | Impact                                    | Likelihood | Mitigation Strategy                      |
 | -------- | ---------------- | ----------------------------------------- | ---------- | ---------------------------------------- |
 | **P-01** | Malicious Server | Long-term tracking of TEE instance        | High       | Use Privacy-Preserving Attestation (DAA) |
-| **P-02** | Network Observer | Identification of agent mesh topology     | Medium     | Encrypt Provenance within the session    |
+| **P-02** | Network Observer | Identification of agent mesh topology     | Medium     | Send ephemeral ids, no names (4.2)       |
 | **P-03** | Service Provider | Linking disparate user accounts via HW ID | High       | Strict Data Minimization Policies        |
 
 ## 4. Technical Mitigations and Best Practices
@@ -46,13 +46,13 @@ Implementations SHOULD prefer attestation schemes that utilize **Direct Anonymou
 
 The `Attest-Provenance` header MUST only contain the minimal information required for security auditing. Identifiers for intermediate agents SHOULD be ephemeral or localized to the specific agent mesh.
 
-### 4.3 Provenance Encryption
+### 4.3 Headers Are Not Encrypted
 
-`OpenHTTPA` ensures that all sensitive headers, including `Attest-Provenance`, are encrypted within the established AtHS session, protecting them from passive network observers.
+`OpenHTTPA` encrypts message bodies, not headers. `Attest-Provenance` is visible wherever TLS ends, for example at a CDN or load balancer. The mesh client therefore strips names, endpoints and quotes and uses ephemeral ids. Leave the header out if the public keys and capabilities of the agents are sensitive as well.
 
-### 4.4 Encrypted Client Hello (Metadata Protection)
+### 4.4 Handshake Metadata
 
-Handshake parameters such as the requested protocol versions, cipher suites, and specific routing identifiers can uniquely fingerprint a client or agent prior to session establishment. `OpenHTTPA` mitigates this via the `Attest-Encrypted-Hello` extension, allowing the client to encapsulate these fields using ML-KEM HPKE. This reduces the observable metadata to cover traffic, hindering traffic analysis and censorship attempts.
+Handshake parameters (protocol versions, cipher suites, public key shares, attestation evidence) can help to fingerprint a client or agent. An outer TLS connection hides them from the network path, but not from whoever terminates that TLS. They contain no application data. `OpenHTTPA` does not try to hide them from the TLS edge ([ADR-007](../adr/ADR-007-encrypted-hello.md)).
 
 ## 5. User Agency and Transparency
 

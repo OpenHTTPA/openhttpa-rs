@@ -35,7 +35,7 @@ impl McpTool for MockTool {
 
 struct MockTransport {
     executor: Arc<AtHsExecutor>,
-    sessions: Arc<dashmap::DashMap<String, Arc<openhttpa_crypto::hkdf::SessionKeys>>>,
+    sessions: Arc<dashmap::DashMap<String, openhttpa_core::session::AttestSession>>,
 }
 
 impl AttestTransport for MockTransport {
@@ -66,6 +66,10 @@ impl AttestTransport for MockTransport {
                         &AtHsRequest {
                             client_suites: &req_hdrs.cipher_suites,
                             client_versions: &req_hdrs.versions,
+                            client_offer: &openhttpa_headers::transcript::offer_hash(
+                                &req_hdrs.cipher_suites,
+                                &req_hdrs.versions,
+                            ),
                             client_random: &client_random,
                             client_challenge: &client_challenge_fixed,
                             client_share: &client_share,
@@ -85,8 +89,18 @@ impl AttestTransport for MockTransport {
                 let key_share_json = serde_json::to_vec(&server_share).unwrap();
 
                 let keys = result.session_keys.clone();
-                self.sessions
-                    .insert(result.atb_id.to_string(), Arc::new(keys));
+                self.sessions.insert(
+                    result.atb_id.to_string(),
+                    openhttpa_core::session::AttestSession::new(
+                        result.atb_id.clone(),
+                        suite,
+                        openhttpa_proto::ProtocolVersion::V2,
+                        keys,
+                        std::time::Instant::now() + std::time::Duration::from_secs(3600),
+                        openhttpa_core::session::ReplayStrategy::default(),
+                        None,
+                    ),
+                );
 
                 let resp_hdrs = AtHsResponseHeaders {
                     cipher_suite: suite,
@@ -119,46 +133,32 @@ impl AttestTransport for MockTransport {
                     .unwrap()
                     .to_str()
                     .unwrap();
-                let keys = self
-                    .sessions
-                    .get(base_id_str)
-                    .ok_or_else(|| SendError::Protocol("Session not found".to_owned()))?;
-
+                let session = self.sessions.get(base_id_str).unwrap();
+                let number = openhttpa_headers::decode_attest_ticket(&request.headers)
+                    .unwrap()
+                    .nonce;
+                let body = openhttpa_transport::connection::to_bytes(request.body, 65536)
+                    .await
+                    .unwrap();
+                let sealed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let ciphertext = hex::decode(sealed["ciphertext"].as_str().unwrap()).unwrap();
+                let call = session.open_request(number, ciphertext).unwrap();
+                let call: serde_json::Value = serde_json::from_slice(&call).unwrap();
                 let res_body = json!({
                     "jsonrpc": "2.0",
-                    "id": "1",
+                    "id": call["id"],
                     "result": { "status": "success" }
                 });
                 let plaintext = serde_json::to_vec(&res_body).unwrap();
 
-                // Encrypt response
-                let counter = 1u64; // In mock, we use fixed counter for simplicity
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes.copy_from_slice(&keys.server_write_iv);
-                let count_bytes = counter.to_be_bytes();
-                for (i, b) in count_bytes.iter().enumerate() {
-                    nonce_bytes[4 + i] ^= b;
-                }
-                let aead_nonce =
-                    openhttpa_crypto::aead::AeadNonce::from_slice(&nonce_bytes).unwrap();
-
-                let mut data = plaintext;
-                let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-                aad.extend_from_slice(base_id_str.as_bytes());
-
-                let key = openhttpa_crypto::aead::AeadKey::new(
-                    openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                    &keys.server_write_key,
-                )
-                .unwrap();
-                key.seal_in_place(&aead_nonce, &aad, &mut data).unwrap();
-
+                let (nonce, data) = session.seal_response(number, &plaintext).unwrap();
                 return Ok(TransportResponse {
                     status: http::StatusCode::OK,
                     headers: http::HeaderMap::new(),
                     body: openhttpa_transport::connection::full_body(
                         serde_json::to_vec(&json!({
-                            "ciphertext": hex::encode(data)
+                            "nonce": nonce,
+                        "ciphertext": hex::encode(data)
                         }))
                         .unwrap(),
                     ),
@@ -206,8 +206,7 @@ async fn test_mcp_e2e_flow() {
     let mcp_client = OpenHttpaMcpClient::new_from_client(client);
     let res = mcp_client.call_tool("mock_tool", json!({})).await;
 
-    // The client implementation currently returns a mock success in our stub.
-    assert!(res.is_ok(), "MCP flow failed: {:?}", res.err());
+    assert_eq!(res.unwrap(), json!({ "status": "success" }));
 }
 
 #[tokio::test]

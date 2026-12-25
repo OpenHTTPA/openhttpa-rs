@@ -1,5 +1,5 @@
 # Multi-stage build using cargo-chef to optimize build caching
-FROM rust:1.88-slim AS chef
+FROM rust:1.99-slim-bookworm AS chef
 RUN cargo install --locked cargo-chef
 WORKDIR /src
 
@@ -39,11 +39,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=planner /src/recipe.json recipe.json
 # Build dependencies - this is the caching point
-RUN cargo chef cook --release --recipe-path recipe.json -p multiparty-webapp-backend
+# Not --release: this image runs on mock attestation, which release builds refuse.
+# The workspace dev profile is optimized.
+RUN cargo chef cook --recipe-path recipe.json -p multiparty-webapp-backend
 
 # Now copy the source code and build the final binary
 COPY . .
-RUN cargo build --release --locked -p multiparty-webapp-backend -p http-healthcheck
+RUN cargo build --locked -p multiparty-webapp-backend -p http-healthcheck
 
 # ─── Runtime image ─────────────────────────────────────────────────────────────
 # Use Distroless cc image (includes libgcc and glibc for dynamic linking if needed,
@@ -59,8 +61,8 @@ LABEL org.opencontainers.image.source="https://github.com/openhttpa/openhttpa-rs
 
 # Copy the binaries
 COPY --from=builder /etc/ssl/certs /etc/ssl/certs
-COPY --from=builder /src/target/release/backend /usr/local/bin/backend
-COPY --from=builder /src/target/release/http-healthcheck /usr/local/bin/healthcheck
+COPY --from=builder /src/target/debug/backend /usr/local/bin/backend
+COPY --from=builder /src/target/debug/http-healthcheck /usr/local/bin/healthcheck
 
 # Set up environment
 ENV RUST_LOG=info

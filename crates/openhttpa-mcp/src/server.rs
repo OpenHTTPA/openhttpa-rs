@@ -73,7 +73,7 @@ impl OpenHttpaMcpServer {
                             json!({
                                 "name": t.name(),
                                 "description": t.description(),
-                                "input_schema": t.input_schema(),
+                                "inputSchema": t.input_schema(),
                             })
                         })
                         .collect()

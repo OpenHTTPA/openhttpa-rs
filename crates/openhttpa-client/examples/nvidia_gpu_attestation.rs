@@ -18,8 +18,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("--- `OpenHTTPA` NVIDIA GPU Attestation Example ---");
 
     // 1. Initialise TEE providers.
-    // In a real system, these would use actual hardware-backed providers.
-    // Here we use MockTeeProvider (for TDX/SNP simulation) and NvidiaGpuTeeProvider (Hopper simulation).
+    // The CPU TEE is a mock here. The GPU provider is real: it only produces a
+    // quote on a machine with an NVIDIA GPU in confidential computing mode.
     let host_tee = Arc::new(MockTeeProvider::default());
     let gpu_tee = Arc::new(NvidiaGpuTeeProvider);
 
@@ -43,9 +43,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // For this example, we'll just print what would happen since there's no server running.
     println!("(Handshake logic would send Attest-Quotes: [tdx_quote, nvidia_gpu_quote])");
 
-    // 4. (Optional) Configure a verifier if we want to verify the server's identity.
-    // We can add the NvidiaGpuVerifier to ensure the server is also running on an NVIDIA GPU.
-    // let verifier = NvidiaGpuVerifier::default();
+    // 4. To check a server's GPU, put an NvidiaRemoteVerifier for NvidiaGpu in a
+    // CompositeVerifier next to the CPU verifier, and tell the builder
+    // `.required_server_quote_types([QuoteType::Tdx, QuoteType::NvidiaGpu])`.
 
     println!("Example complete.");
     Ok(())

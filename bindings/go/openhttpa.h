@@ -54,6 +54,9 @@ char *openhttpa_confidential_chat(struct OpenHttpaCtx *ctx,
 /**
  * Handle a server-side `OpenHTTPA` handshake request.
  *
+ * Takes and returns the JSON of `openhttpa_server::json_handshake`, evidence
+ * included. Returns null if the handshake fails.
+ *
  * # Safety
  *
  * The `request_json` pointer must be a valid, null-terminated C string.
@@ -61,26 +64,45 @@ char *openhttpa_confidential_chat(struct OpenHttpaCtx *ctx,
 char *openhttpa_server_handshake(struct OpenHttpaCtx *ctx, const char *request_json);
 
 /**
- * Decrypt a server-side `OpenHTTPA` request payload.
+ * Check and decrypt a server-side `OpenHTTPA` trusted request.
+ *
+ * `method`, `target` (path and query), `authority` (the `Host` header) and
+ * `headers_json` (an object of header names and values) are those of the request
+ * as it was received. Together with the `Attest-Ticket` header they prove that
+ * the client sent this body to this resource, once.
+ *
+ * Returns the hex plaintext and stores the request number, which
+ * [`openhttpa_server_encrypt`] needs, in `request_out`. Returns null if the
+ * request is not authentic or was seen before.
  *
  * # Safety
  *
- * Both `atb_id_str` and `ciphertext_hex` must be valid, null-terminated C strings.
+ * `ctx` must come from [`openhttpa_ctx_new`], `request_out` must be valid for
+ * writes, and all strings must be valid and null-terminated.
  */
 char *openhttpa_server_decrypt(struct OpenHttpaCtx *ctx,
                                const char *atb_id_str,
-                               uint64_t nonce_val,
-                               const char *ciphertext_hex);
+                               const char *method,
+                               const char *target,
+                               const char *authority,
+                               const char *headers_json,
+                               const char *ciphertext_hex,
+                               uint64_t *request_out);
 
 /**
- * Encrypt a server-side `OpenHTTPA` response payload.
+ * Encrypt the response to a trusted request.
+ *
+ * `request` is the number [`openhttpa_server_decrypt`] stored for that request.
+ * Returns the JSON body to send, or null on error.
  *
  * # Safety
  *
- * Both `atb_id_str` and `plaintext_hex` must be valid, null-terminated C strings.
+ * `ctx` must come from [`openhttpa_ctx_new`], and both strings must be valid and
+ * null-terminated.
  */
 char *openhttpa_server_encrypt(struct OpenHttpaCtx *ctx,
                                const char *atb_id_str,
+                               uint64_t request,
                                const char *plaintext_hex);
 
 /**

@@ -14,7 +14,7 @@ export default function Home() {
   const [inbox, setInbox] = useState<{ id: string; payload: string; intent: string }[]>([]);
   const [loading, setLoading] = useState(false);
 
-  const [isTeeVerified, setIsTeeVerified] = useState(false);
+  const [hasTeeQuote, setHasTeeQuote] = useState(false);
   const [teeQuote, setTeeQuote] = useState<any>(null);
 
   const [clarification, setClarification] = useState<{
@@ -27,10 +27,12 @@ export default function Home() {
     setLogs((prev) => [`[${new Date().toLocaleTimeString()}] ${msg}`, ...prev]);
   };
 
-  const handleVerifyTee = async () => {
+  const handleFetchQuote = async () => {
     setLoading(true);
-    addLog(`Requesting TDX Attestation Quote from Agent Server...`);
-    const nonce = Math.random().toString(36).substring(2);
+    addLog(`Requesting attestation from the agent server...`);
+    const nonce = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
 
     try {
       const response = await fetch('/api/graphql', {
@@ -40,9 +42,12 @@ export default function Home() {
           query: `
             query GetAttestation($nonce: String!) {
               getAgentAttestation(nonce: $nonce) {
-                quoteType
-                rawBase64
-                quddBase64
+                simulated
+                quotes {
+                  quoteType
+                  rawBase64
+                  quddBase64
+                }
               }
             }
           `,
@@ -51,21 +56,21 @@ export default function Home() {
       });
 
       const result = await response.json();
-      const quote = result.data?.getAgentAttestation;
+      const attestation = result.data?.getAgentAttestation;
 
-      if (quote) {
-        setTeeQuote(quote);
-        // Simulate cryptographic verification
+      if (attestation) {
+        setTeeQuote(attestation);
+        // This page has no verifier. Never present a quote as verified.
+        setHasTeeQuote(true);
+        const types = attestation.quotes.map((q: any) => q.quoteType.toUpperCase()).join(' + ');
         addLog(
-          `Received ${quote.quoteType.toUpperCase()} Quote. Simulating cryptographic verification...`,
+          attestation.simulated
+            ? `Received a simulated ${types} quote. It proves nothing about the server.`
+            : `Received a ${types} quote from the server's hardware. This page did NOT verify it.`,
         );
-        setTimeout(() => {
-          setIsTeeVerified(true);
-          addLog(`Success! Agent Server TEE identity verified against Intel PCK.`);
-          setLoading(false);
-        }, 1000);
+        setLoading(false);
       } else {
-        addLog(`Error: Failed to fetch attestation quote.`);
+        addLog(`Error: ${result.errors?.[0]?.message ?? 'no attestation in the response'}`);
         setLoading(false);
       }
     } catch (err: any) {
@@ -262,35 +267,46 @@ export default function Home() {
 
           <section className="space-y-4">
             <h2 className="font-outfit text-2xl font-bold flex items-center justify-between">
-              <span>Agent Server TEE Verification</span>
-              {isTeeVerified && (
-                <span className="text-sm px-3 py-1 bg-emerald-500/20 text-emerald-400 rounded-full border border-emerald-500/30">
-                  Verified TDX TEE
+              <span>Agent Server TEE Quote</span>
+              {hasTeeQuote && (
+                <span className="text-sm px-3 py-1 bg-amber-500/20 text-amber-400 rounded-full border border-amber-500/30">
+                  {teeQuote?.simulated
+                    ? 'Simulated quote (not verified)'
+                    : 'Hardware quote (not verified by this page)'}
                 </span>
               )}
             </h2>
-            {!isTeeVerified ? (
+            {!hasTeeQuote ? (
               <div className="bg-slate-900/50 p-6 rounded-xl border border-rose-500/30 text-center space-y-4">
                 <p className="text-slate-300">
                   Before transmitting highly sensitive AIQL intent or E2E encrypted payloads, you
                   must verify the cryptographic identity of the remote Agent Server.
                 </p>
                 <button
-                  onClick={handleVerifyTee}
+                  onClick={handleFetchQuote}
                   disabled={loading}
                   className="px-6 py-3 bg-rose-600 hover:bg-rose-500 active:bg-rose-700 disabled:opacity-50 rounded-lg font-outfit font-semibold shadow-lg shadow-rose-500/30 transition-all"
                 >
-                  Request & Verify TDX Quote
+                  Request TEE Quote
                 </button>
               </div>
             ) : (
               <div className="bg-slate-900/50 p-4 rounded-xl border border-emerald-500/30 space-y-2">
                 <p className="text-sm text-slate-300">
-                  The remote Agent Server is running inside a verified Intel TDX environment.
+                  {teeQuote?.simulated
+                    ? 'This server has no TEE, so the quote is simulated.'
+                    : 'This quote comes from the server’s hardware.'}{' '}
+                  This page did not check it. A real client must verify it before sending anything
+                  sensitive.
                 </p>
-                <div className="bg-slate-950 p-3 rounded font-mono text-xs text-emerald-400 overflow-hidden text-ellipsis whitespace-nowrap">
-                  QUDD: {teeQuote?.quddBase64}
-                </div>
+                {teeQuote?.quotes.map((q: any) => (
+                  <div
+                    key={q.quoteType}
+                    className="bg-slate-950 p-3 rounded font-mono text-xs text-emerald-400 overflow-hidden text-ellipsis whitespace-nowrap"
+                  >
+                    {q.quoteType}: {q.rawBase64}
+                  </div>
+                ))}
               </div>
             )}
           </section>
@@ -343,7 +359,7 @@ export default function Home() {
             </div>
             <button
               onClick={handleDispatch}
-              disabled={loading || !isTeeVerified || (!agentPayload.trim() && !e2ePayload.trim())}
+              disabled={loading || !hasTeeQuote || (!agentPayload.trim() && !e2ePayload.trim())}
               className="w-full sm:w-auto px-6 py-3 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg font-outfit font-semibold shadow-lg shadow-indigo-500/30 transition-all"
             >
               Dispatch Intent

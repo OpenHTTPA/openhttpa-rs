@@ -1,20 +1,120 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright 2026 The `OpenHTTPA` Foundation (openhttpa.org)
 
-//! Intel TDX provider via `tdx_attest` crate.
+//! Intel TDX provider using the Linux `configfs-tsm` report interface.
 //!
-//! # Safety
-//! The `tdx_attest` C library is called through its Rust wrapper. All unsafe
-//! operations are isolated in this module.
+//! The kernel (6.7 or later) exposes quote generation as plain files under
+//! `/sys/kernel/config/tsm/report`, so no vendor library or unsafe code is
+//! needed. Creating a report requires root or an equivalent grant on that
+//! directory.
 
-#![allow(unsafe_code)] // TDX SDK requires unsafe FFI
-
+use crate::evidence::AttestationEvidence;
+use crate::provider::{QuoteRequest, TeeAdapter, TeeProvider, TeeProviderError};
 use bytes::Bytes;
-
 use openhttpa_proto::{AttestQuote, QuoteType};
 
-use crate::evidence::{AttestationEvidence, TdxEvidence};
-use crate::provider::{QuoteRequest, TeeAdapter, TeeProvider, TeeProviderError};
+#[cfg(feature = "tdx")]
+mod tsm {
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) const REPORT_DIR: &str = "/sys/kernel/config/tsm/report";
+
+    /// One report directory, removed again when dropped.
+    struct Report(PathBuf);
+
+    impl Drop for Report {
+        fn drop(&mut self) {
+            if let Err(e) = fs::remove_dir(&self.0) {
+                tracing::warn!("could not remove {}: {e}", self.0.display());
+            }
+        }
+    }
+
+    /// Ask the kernel for a TD quote whose `REPORTDATA` is `report_data`.
+    pub(super) fn tdx_quote(base: &Path, report_data: &[u8; 64]) -> io::Result<Vec<u8>> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        // A directory per call keeps concurrent handshakes apart.
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("openhttpa-{}-{id}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let report = Report(dir);
+
+        let provider = fs::read_to_string(report.0.join("provider"))?;
+        if provider.trim() != "tdx_guest" {
+            return Err(io::Error::other(format!(
+                "configfs-tsm provider is '{}', not tdx_guest",
+                provider.trim()
+            )));
+        }
+
+        fs::write(report.0.join("inblob"), report_data)?;
+        let quote = fs::read(report.0.join("outblob"))?;
+        // The kernel counts writes. More than ours means that someone else
+        // changed the input, so the quote may cover other data.
+        let generation = fs::read_to_string(report.0.join("generation"))?;
+        if generation.trim() != "1" {
+            return Err(io::Error::other("report was modified concurrently"));
+        }
+        if quote.is_empty() {
+            return Err(io::Error::other("kernel returned an empty TD quote"));
+        }
+        Ok(quote)
+    }
+}
+
+/// Where the kernel (6.16 or later) lets root read and extend `RTMR3`.
+#[cfg(feature = "tdx")]
+const RTMR3: &str = "/sys/class/misc/tdx_guest/measurements/rtmr3:sha384";
+
+/// Measure the model at `path` into `RTMR3`, so that every later quote names it
+/// (ADR-010). Returns its [`crate::model::model_digest`].
+///
+/// Call it before loading the model, and load exactly the files it read. They
+/// must be out of the host's reach by then: in memory (tmpfs), or on a disk with
+/// integrity protection. The host can change an ordinary disk after this.
+///
+/// A register can't be reset without a restart of the guest. Calling this again
+/// for the same model changes nothing. For another model it is an error.
+///
+/// # Errors
+/// [`TeeProviderError::NotAvailable`] if the kernel doesn't offer the register,
+/// and [`TeeProviderError::Config`] if something else was measured into it or the
+/// model can't be read.
+#[cfg(feature = "tdx")]
+pub fn measure_model(path: &std::path::Path) -> Result<[u8; 48], TeeProviderError> {
+    measure_model_into(std::path::Path::new(RTMR3), path)
+}
+
+#[cfg(feature = "tdx")]
+fn measure_model_into(
+    rtmr3: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<[u8; 48], TeeProviderError> {
+    let register = || {
+        std::fs::read(rtmr3)
+            .map_err(|e| TeeProviderError::NotAvailable(format!("{}: {e}", rtmr3.display())))
+    };
+    let before = register()?;
+    let digest = crate::model::model_digest(path)
+        .map_err(|e| TeeProviderError::Config(format!("model: {e}")))?;
+    let expected = crate::model::rtmr3_with_model(&digest);
+    if before == [0; 48] {
+        std::fs::write(rtmr3, digest)
+            .map_err(|e| TeeProviderError::NotAvailable(format!("{}: {e}", rtmr3.display())))?;
+    }
+    // Also catches another process that measured something at the same time.
+    if register()? != expected {
+        return Err(TeeProviderError::Config(
+            "RTMR3 already holds another measurement; restart the guest to serve another model"
+                .to_owned(),
+        ));
+    }
+    Ok(digest)
+}
 
 /// TDX attestation provider.
 pub struct TdxTeeProvider;
@@ -24,29 +124,26 @@ impl TeeAdapter for TdxTeeProvider {
         QuoteType::Tdx
     }
 
+    #[cfg(feature = "tdx")]
     fn generate_evidence(
         &self,
         request: &QuoteRequest,
     ) -> Result<AttestationEvidence, TeeProviderError> {
-        #[cfg(feature = "tdx")]
-        {
-            use tdx_attest::get_tdx_quote;
-            let report_data_hex = hex::encode(request.report_data);
-            let quote_bytes = get_tdx_quote(report_data_hex)
-                .map_err(|e| TeeProviderError::QuoteGeneration(format!("{e:?}")))?;
+        let quote = tsm::tdx_quote(std::path::Path::new(tsm::REPORT_DIR), &request.report_data)
+            .map_err(|e| TeeProviderError::QuoteGeneration(format!("configfs-tsm: {e}")))?;
+        Ok(AttestationEvidence::Tdx(crate::evidence::TdxEvidence {
+            quote: Bytes::from(quote),
+            // The verifier fetches PCK collateral from Intel itself.
+            pck_cert_uri: None,
+            hcl_runtime_data: None,
+        }))
+    }
 
-            Ok(AttestationEvidence::Tdx(TdxEvidence {
-                quote: Bytes::from(quote_bytes),
-                // M-03: Use None — the real PCK cert URI is fetched dynamically
-                // by the verifier from Intel's PCS; hardcoding a URI here would
-                // silently break production verification.
-                pck_cert_uri: None,
-                hcl_runtime_data: None,
-            }))
-        }
-
-        #[allow(unreachable_code)]
-        #[cfg(not(feature = "tdx"))]
+    #[cfg(not(feature = "tdx"))]
+    fn generate_evidence(
+        &self,
+        _request: &QuoteRequest,
+    ) -> Result<AttestationEvidence, TeeProviderError> {
         Err(TeeProviderError::NotAvailable(
             "TDX feature not enabled at compile time".to_owned(),
         ))
@@ -54,9 +151,8 @@ impl TeeAdapter for TdxTeeProvider {
 
     fn is_available(&self) -> bool {
         #[cfg(feature = "tdx")]
-        let res = std::path::Path::new("/dev/tdx-guest").exists()
-            || std::path::Path::new("/dev/tdx_guest").exists()
-            || std::path::Path::new("/dev/tdx-attest").exists();
+        let res = std::path::Path::new("/dev/tdx_guest").exists()
+            && std::path::Path::new(tsm::REPORT_DIR).is_dir();
 
         #[cfg(not(feature = "tdx"))]
         let res = false;
@@ -79,45 +175,38 @@ impl TeeProvider for TdxTeeProvider {
         <Self as TeeAdapter>::is_available(self)
     }
 
+    /// Always fails: TDX has no sealing-key instruction. `MRTD` is public, so
+    /// a key derived from it would not be secret.
     fn derive_key(&self, _context: &[u8]) -> Result<[u8; 32], TeeProviderError> {
-        #[cfg(feature = "tdx")]
-        {
-            // =====================================================================
-            // EDUCATIONAL NOTE FOR ENTRY-LEVEL DEVELOPERS: INTEL TDX KEY DERIVATION
-            // =====================================================================
-            // Intel TDX (Trust Domain Extensions) isolates entire VMs, unlike SGX which
-            // isolates individual processes (enclaves). Because of this, TDX lacks a
-            // direct equivalent to SGX's exact `EGETKEY` instruction for sealing data.
-            //
-            // Instead, we derive a key dynamically by:
-            // 1. Fetching a "TD Report" from the CPU via the `TDCALL [TDG.MR.REPORT]` instruction.
-            // 2. We inject our custom `context` (like a database name) into the `REPORTDATA`
-            //    field of the request, mixing our application state into the hardware call.
-            // 3. The CPU returns a structure containing the `MRTD` (Measurement of the TD),
-            //    which uniquely identifies this exact VM image.
-            // 4. We combine the hardware-derived `MRTD` and our `context` using a key
-            //    derivation function (like HKDF-SHA384) to generate a unique encryption key.
-            //
-            // Like SGX, this requires Intel's TDX SDK C-FFI linking. We provide a mocked
-            // simulation for our standard Rust workspace compilation below.
-            // =====================================================================
-
-            // In a real TDX enclave, we would invoke:
-            // let mut report_data = [0u8; 64];
-            // let copy_len = std::cmp::min(context.len(), 64);
-            // report_data[..copy_len].copy_from_slice(&context[..copy_len]);
-            // let tdx_report = tdx_attest::get_tdx_report(&report_data)?;
-            // let hardware_secret = tdx_report.mrtd; // Derived hardware measurement
-
-            // For now, this is a simulated interface as we await Intel's TDX keying primitives.
-            return Err(TeeProviderError::Enclave(
-                "TDX dynamic key derivation requires TDX SDK C-FFI linking.".to_owned(),
-            ));
-        }
-
-        #[allow(unreachable_code)]
         Err(TeeProviderError::NotAvailable(
-            "TDX feature not enabled at compile time".to_owned(),
+            "TDX has no hardware sealing key".to_owned(),
         ))
+    }
+}
+
+#[cfg(all(test, feature = "tdx"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_tsm_interface_is_an_error() {
+        let missing = std::path::Path::new("/nonexistent/tsm/report");
+        assert!(tsm::tdx_quote(missing, &[7u8; 64]).is_err());
+    }
+
+    /// `tests/integration/tests/tee_hardware.rs` covers the real register.
+    #[test]
+    fn a_register_with_another_measurement_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rtmr3, model) = (dir.path().join("rtmr3"), dir.path().join("m.gguf"));
+        std::fs::write(&model, "weights").unwrap();
+        assert!(measure_model_into(&rtmr3, &model).is_err(), "no register");
+
+        let digest = crate::model::model_digest(&model).unwrap();
+        std::fs::write(&rtmr3, crate::model::rtmr3_with_model(&digest)).unwrap();
+        assert_eq!(measure_model_into(&rtmr3, &model).unwrap(), digest);
+
+        std::fs::write(&model, "other weights").unwrap();
+        assert!(measure_model_into(&rtmr3, &model).is_err());
     }
 }

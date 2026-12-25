@@ -14,7 +14,9 @@ redis = { workspace = true }
 openhttpa-core = { workspace = true }
 openhttpa-proto = { workspace = true }
 openhttpa-crypto = { workspace = true }
-openhttpa-tee = { workspace = true }
+# Hardware support is always built in. It needs no vendor libraries at build time.
+openhttpa-tee = { workspace = true, features = ["tdx", "nvidia_gpu"] }
+openhttpa-config = { workspace = true }
 openhttpa-a2a = { workspace = true }
 openhttpa-zk = { workspace = true }
 openhttpa-identity-chain = { workspace = true }
@@ -27,9 +29,11 @@ futures = { workspace = true }
 async-stream = "0.3.6"
 async-trait = "0.1"
 openhttpa-aiql = { workspace = true }
-openhttpa-llm = { workspace = true }
 uuid = { version = "1.23.4", features = ["v4"] }
 sha2 = { workspace = true }
 base64ct = { workspace = true }
 hex.workspace = true
 postcard.workspace = true
+
+[dev-dependencies]
+temp-env = { workspace = true }

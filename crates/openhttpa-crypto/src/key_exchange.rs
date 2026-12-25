@@ -58,12 +58,16 @@ use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::pqc::MlKemPair;
+use openhttpa_proto::CipherSuite;
 
 /// An error from a key exchange operation.
 // MED-06: non_exhaustive prevents breaking changes when new variants are added.
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum KeyExchangeError {
+    /// The cipher suite has no hybrid key exchange in this implementation.
+    #[error("cipher suite {0} is not supported by the hybrid key exchange")]
+    UnsupportedSuite(CipherSuite),
     /// Classical or post-quantum key generation failed.
     #[error("key generation failed")]
     KeyGeneration,
@@ -209,7 +213,9 @@ pub struct KeyShare {
     pub mlkem_public: Vec<u8>,
 }
 
-/// A hybrid key pair combining X25519 (classical) + ML-KEM-768 (post-quantum).
+/// A hybrid key pair combining a classical and a post-quantum component:
+/// X25519 + ML-KEM-768 by default, or the pair named by a cipher suite
+/// ([`HybridKemPair::generate_for`]).
 ///
 /// The shared secret is the concatenation of both ECDHE and KEM shared
 /// secrets, fed together into HKDF:
@@ -220,6 +226,7 @@ pub struct KeyShare {
 /// ```
 pub struct HybridKemPair {
     ecdhe: EcdhePair,
+    ecdhe_algorithm: &'static agreement::Algorithm,
     mlkem: MlKemPair,
 }
 
@@ -230,9 +237,33 @@ impl HybridKemPair {
     /// # Errors
     /// Returns [`Err`] if classical or PQC key generation fails.
     pub fn generate() -> Result<Self, KeyExchangeError> {
-        let ecdhe = EcdhePair::generate_x25519()?;
-        let mlkem = MlKemPair::generate().map_err(|e| KeyExchangeError::Pqc(e.to_string()))?;
-        Ok(Self { ecdhe, mlkem })
+        Self::generate_for(CipherSuite::X25519MlKem768Aes256GcmSha384)
+    }
+
+    /// Generate a fresh hybrid key pair for the key exchange `suite` names.
+    ///
+    /// # Errors
+    /// Returns [`KeyExchangeError::UnsupportedSuite`] if `suite` is not a hybrid
+    /// suite implemented here, or another error if key generation fails.
+    pub fn generate_for(suite: CipherSuite) -> Result<Self, KeyExchangeError> {
+        let (ecdhe, ecdhe_algorithm, mlkem) = match suite {
+            CipherSuite::X25519MlKem768Aes256GcmSha384 => (
+                EcdhePair::generate_x25519()?,
+                &agreement::X25519,
+                MlKemPair::generate(),
+            ),
+            CipherSuite::P384MlKem1024Aes256GcmSha384 => (
+                EcdhePair::generate_p384()?,
+                &agreement::ECDH_P384,
+                MlKemPair::generate_1024(),
+            ),
+            other => return Err(KeyExchangeError::UnsupportedSuite(other)),
+        };
+        Ok(Self {
+            ecdhe,
+            ecdhe_algorithm,
+            mlkem: mlkem.map_err(|e| KeyExchangeError::Pqc(e.to_string()))?,
+        })
     }
 
     /// Produce the public [`KeyShare`] to send to the peer.
@@ -279,11 +310,15 @@ impl HybridKemPair {
         self,
         client_share: &KeyShare,
     ) -> Result<(HybridSharedSecret, Vec<u8>), KeyExchangeError> {
-        let Self { ecdhe, mlkem } = self;
+        let Self {
+            ecdhe,
+            ecdhe_algorithm,
+            mlkem,
+        } = self;
         let server_ecdhe_pub = ecdhe.public_key.clone();
 
         // Classical ECDHE agreement
-        let ecdhe_ss = ecdhe.agree(&agreement::X25519, &client_share.ecdhe_public)?;
+        let ecdhe_ss = ecdhe.agree(ecdhe_algorithm, &client_share.ecdhe_public)?;
 
         // PQC encapsulation against client's encap key
         let (mlkem_ss, ciphertext) = mlkem
@@ -333,12 +368,16 @@ impl HybridKemPair {
         server_share: &KeyShare,
         mlkem_ciphertext: &[u8],
     ) -> Result<HybridSharedSecret, KeyExchangeError> {
-        let Self { ecdhe, mlkem } = self;
+        let Self {
+            ecdhe,
+            ecdhe_algorithm,
+            mlkem,
+        } = self;
         let client_ecdhe_pub = ecdhe.public_key.clone();
         let client_mlkem_pub = mlkem.public_encap_key().to_vec();
 
         // Classical ECDHE agreement
-        let ecdhe_ss = ecdhe.agree(&agreement::X25519, &server_share.ecdhe_public)?;
+        let ecdhe_ss = ecdhe.agree(ecdhe_algorithm, &server_share.ecdhe_public)?;
 
         // PQC decapsulation using our private decap key
         let mlkem_ss = mlkem
@@ -437,10 +476,10 @@ impl HybridSharedSecret {
                 + mlkem_ct.len(),
         );
 
-        // Fixed-size secrets are written without a length prefix because
-        // their sizes are constant in all current cipher suites (32 bytes).
-        // If variable-size shared secrets are ever introduced, length-prefix
-        // them here as well.
+        // The secrets are written without a length prefix because their sizes
+        // are fixed by the cipher suite (ECDHE: 32 bytes for X25519, 48 for
+        // P-384; ML-KEM: always 32). The length-prefixed public keys below
+        // keep the two suites' inputs distinct.
         ikm.extend_from_slice(&ecdhe);
         ikm.extend_from_slice(&mlkem);
 
@@ -481,6 +520,67 @@ impl HybridSharedSecret {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p384_mlkem1024_round_trip_uses_the_named_primitives() {
+        let suite = CipherSuite::P384MlKem1024Aes256GcmSha384;
+        let client = HybridKemPair::generate_for(suite).unwrap();
+        let server = HybridKemPair::generate_for(suite).unwrap();
+        let client_share = client.public_key_share();
+        let server_share = server.public_key_share();
+        // Uncompressed P-384 point; FIPS 203 ML-KEM-1024 sizes.
+        assert_eq!(client_share.ecdhe_public.len(), 97);
+        assert_eq!(client_share.mlkem_public.len(), 1568);
+
+        let (server_secret, ct) = server.server_combine(&client_share).unwrap();
+        assert_eq!(ct.len(), 1568);
+        let client_secret = client.client_combine(&server_share, &ct).unwrap();
+        assert_eq!(server_secret.as_bytes(), client_secret.as_bytes());
+    }
+
+    /// A share made for one suite must never complete under the other.
+    #[test]
+    fn key_shares_do_not_cross_suites() {
+        let level3 = CipherSuite::X25519MlKem768Aes256GcmSha384;
+        let level5 = CipherSuite::P384MlKem1024Aes256GcmSha384;
+        for (ours, theirs) in [(level3, level5), (level5, level3)] {
+            let good = HybridKemPair::generate_for(ours)
+                .unwrap()
+                .public_key_share();
+            let bad = HybridKemPair::generate_for(theirs)
+                .unwrap()
+                .public_key_share();
+            // Each component has to be refused on its own.
+            for share in [
+                KeyShare {
+                    ecdhe_public: bad.ecdhe_public.clone(),
+                    mlkem_public: good.mlkem_public.clone(),
+                },
+                KeyShare {
+                    ecdhe_public: good.ecdhe_public.clone(),
+                    mlkem_public: bad.mlkem_public.clone(),
+                },
+            ] {
+                let server = HybridKemPair::generate_for(ours).unwrap();
+                assert!(server.server_combine(&share).is_err(), "{ours}");
+            }
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn classical_suites_have_no_hybrid_key_exchange() {
+        for suite in [
+            CipherSuite::X25519Aes256GcmSha384,
+            CipherSuite::P256Aes256GcmSha256,
+            CipherSuite::X25519ChaCha20Poly1305Sha256,
+        ] {
+            assert!(matches!(
+                HybridKemPair::generate_for(suite),
+                Err(KeyExchangeError::UnsupportedSuite(s)) if s == suite
+            ));
+        }
+    }
 
     #[test]
     fn x25519_round_trip() {

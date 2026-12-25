@@ -11,9 +11,9 @@
 
 `openhttpa-llm` provides a **confidential LLM inference client** via OpenHTTPA attested sessions. It wraps an `OpenHttpaClient` and a confidential inference endpoint (e.g. a TEE-hosted Llama-3, GPT-4-compatible, or other OpenAI API-compatible server) to provide end-to-end attested, AEAD-encrypted LLM inference calls.
 
-All request and response payloads are encrypted under the `AtB` session keys derived during the `AtHS` handshake. The server's TEE attestation quote proves that the model weights, runtime, and inference code match a known measurement before any prompt is sent.
+All request and response payloads are encrypted under the `AtB` session keys derived during the `AtHS` handshake. The server's TEE attestation quote proves which software was measured at launch, before any prompt is sent. It covers the model weights only if they are part of that measurement. Weights loaded later are **not** covered: `model_id` is a hash of the model's name, not of its weights. To name the weights as well, measure them on the server and require them with `TdxPolicy::with_model` ([ADR-010](../../docs/adr/ADR-010-model-measurement.md)).
 
-**Optional V-AI provenance**: When the server supports Verified AI (`openhttpa-zk::ZkMode::VerifiedAi`), the response includes a `provenance_proof` field containing a RISC Zero STARK receipt proving the specific model and input hash produced the specific output hash, without revealing model weights.
+**Optional V-AI provenance**: When the server supports Verified AI (`openhttpa-zk::ZkMode::VerifiedAi`), the response includes a `provenance_proof` field containing a RISC Zero receipt that binds hashes of the model name, the messages and the reply to the session. It does not prove that the model computed the reply: that rests on the attested server.
 
 ---
 

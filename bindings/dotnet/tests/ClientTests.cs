@@ -1,35 +1,38 @@
 using System;
 using Xunit;
-using OpenHttpa;
 
 namespace OpenHttpa.Tests
 {
     public class ClientTests
     {
         [Fact]
-        public void TestClientCreationAndDisposal()
+        public void DisposingTwiceIsHarmlessAndUseAfterwardsIsAnError()
         {
-            // Edge case: Test that instantiating and immediately disposing doesn't leak unmanaged memory
-            var client = new OpenHttpaClient("sgx");
-            Assert.NotNull(client);
+            var client = new OpenHttpaClient();
             client.Dispose();
+            client.Dispose();
+            Assert.Throws<ObjectDisposedException>(
+                () => client.Chat("http://127.0.0.1:1", "llama3", "hello"));
         }
 
-        [Fact]
-        public void TestInvalidHardwareType()
+        [Theory]
+        [InlineData("not a uri")]
+        [InlineData("http://127.0.0.1:1")]
+        public void AnInvalidOrUnreachableServerIsAnError(string endpoint)
         {
-            // Edge case: Initializing with an unsupported TEE type should throw
-            var ex = Assert.Throws<Exception>(() => new OpenHttpaClient("unsupported_tee"));
-            Assert.Contains("Failed", ex.Message);
+            using var client = new OpenHttpaClient();
+            var e = Assert.Throws<Exception>(() => client.Chat(endpoint, "llama3", "hello"));
+            Assert.Contains("failed", e.Message);
         }
-        
+
+        /// <summary>Needs a server, so it only runs if OPENHTTPA_SERVER is set.</summary>
         [Fact]
-        public void TestMultipleDisposal()
+        public void AServerAnswers()
         {
-            // Edge case: Disposing multiple times shouldn't crash
-            var client = new OpenHttpaClient("sgx");
-            client.Dispose();
-            client.Dispose(); // Should be a no-op
+            var server = Environment.GetEnvironmentVariable("OPENHTTPA_SERVER");
+            if (string.IsNullOrEmpty(server)) return;
+            using var client = new OpenHttpaClient();
+            Assert.Contains("Hello", client.Chat(server, "llama3", "Hello"));
         }
     }
 }

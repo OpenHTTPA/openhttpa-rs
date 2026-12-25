@@ -30,6 +30,7 @@
 pub mod collateral;
 pub mod evidence;
 pub mod maa_runtime_data;
+pub mod model;
 pub mod provider;
 pub mod telemetry;
 

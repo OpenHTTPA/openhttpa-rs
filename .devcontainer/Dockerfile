@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/devcontainers/rust:1-1.88-bookworm
+FROM mcr.microsoft.com/devcontainers/rust:1-bookworm
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -36,11 +36,6 @@ USER vscode
 RUN curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash && \
     /home/vscode/.cargo/bin/cargo binstall -y cargo-audit cargo-deny maturin cargo-cyclonedx
 
-# Install Foundry
-RUN curl -L https://foundry.paradigm.xyz | bash && \
-    export PATH="/home/vscode/.foundry/bin:$PATH" && \
-    /home/vscode/.foundry/bin/foundryup
-
 # Initialize OPAM and install ProVerif
 RUN opam init --disable-sandboxing --bare -y && \
     opam switch create 4.14.0 -y && \
@@ -48,6 +43,6 @@ RUN opam init --disable-sandboxing --bare -y && \
     opam install -y proverif
 
 # Expose binaries in vscode PATH
-ENV PATH="/home/vscode/.foundry/bin:/home/vscode/.cargo/bin:${PATH}"
+ENV PATH="/home/vscode/.cargo/bin:${PATH}"
 
 USER vscode

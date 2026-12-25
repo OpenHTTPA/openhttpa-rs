@@ -35,7 +35,7 @@ test.describe('Release Validation', () => {
       .click();
     await expect(page.locator('#sub-ok')).toContainText(/alice submitted 100/i);
     await page.click('text=Compute Sum');
-    await expect(page.locator('#rpanel')).toHaveClass(/vis/);
+    await expect(page.locator('#rpanel')).toBeVisible();
     await expect(page.locator('#sum')).toHaveText('100');
   });
 });

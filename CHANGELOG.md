@@ -11,9 +11,163 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+- **⚠️ BREAKING: the handshake covers what the client offered (AUD-18, ADR-009).** Someone on the network
+  path could remove the hybrid post-quantum suite from an offer, and both ends agreed on a classical one.
+  The client in this repository offers a single suite and was not affected. Upgrade clients and servers
+  together. `AtHsRequest` has a new field, `client_offer`.
+- **⚠️ BREAKING: streams and WebSockets no longer show the length, number or timing of tokens (AUD-19, AUD-29,
+  ADR-009).** Frames are padded to 2 KiB and leave every 50 ms, with filler when there is no data.
+  - A stream now carries bytes. Frames don't match what the application wrote. `seal_stream` writes one JSON
+    value per line.
+  - A WebSocket frame holds a list of messages, so `openhttpa_unseal_ws` returns an array.
+  - `AttestWsSession::send_*` queue a message. Success no longer means that it was sent.
+  - The unused `PaddingConfig` is gone.
+- **Evidence can name the model (AUD-27, ADR-010).** `openhttpa_tee::tdx::measure_model` measures the weights
+  into a TDX register, and `TdxPolicy::with_model` makes a client refuse any other model. Tested on TDX with an
+  NVIDIA H100.
+- **⚠️ BREAKING: the agent server returns the quotes of its hardware (AUD-28).** `getAgentAttestation` always
+  returned a simulated quote labelled `tdx`. It now returns a list of `quotes`, and `simulated`. Simulated quotes
+  need a debug build and `OPENHTTPA_ALLOW_MOCK_HARDWARE=1`.
+- **V-AI proofs are bound to one conversation (AUD-20).** Messages were hashed without separators, so a
+  proof for one conversation also matched others. Servers must now hash with
+  `ConfidentialLlmClient::compute_vai_hashes`. `require_provenance` was documented but did not exist; now
+  it does, and refuses replies without a proof.
+- **`chat_stream` no longer hides errors (AUD-21).** It skipped events it could not read, lost events that
+  were split over two chunks, and ended normally when the server reported an error.
+- **The MCP client checks that a response answers its request (AUD-22)**, and no longer reads an empty
+  response as an empty tool list.
+- **The oracle connects only to addresses it has checked (AUD-23).** It resolved a name twice, so DNS
+  rebinding could reach internal services. Azure's platform endpoint, multicast and NAT64 forms of private
+  addresses are refused too.
+- **Demo: script injection, logged secrets and made-up evidence (AUD-24).** Chat messages from other visitors were
+  inserted as HTML, which allowed script injection. The server logged submitted values and messages, and
+  returned a constant as evidence for the sum. The page called simulated evidence "Verified". The content
+  security policy no longer allows inline scripts.
+- **`openhttpa_llm::enclave_inference` is removed (AUD-25).** It had no model and answered with fixed text.
+- **Corrected claims (AUD-26).** The README and reports said that Tamarin proved the protocol, when it had
+  no result. The LLM documentation said that a quote always covers the model weights.
+- **Corrected FIPS claims (CRYPTO-C03).** The FIPS report claimed Level 3, self-tests and an integrity check that
+  do not exist. It now lists what runs in a validated module and what doesn't.
+- **Tamarin proves the handshake.** ML-KEM was modelled as a Diffie-Hellman exchange, and no lemma ever
+  finished. It is now modelled as a KEM, and all six lemmas are verified.
+- **⚠️ BREAKING: responses, streams and WebSockets are bound to their request (AUD-01, ADR-008).**
+  Upgrade clients and servers together. The handshake is unchanged. Someone on the network path could:
+  - hold back a response and deliver it as the answer to a later request;
+  - cut a stream between two frames without anyone noticing;
+  - change the method, path or query of a streamed request, or of any request to the ingress, the C and
+    Go bindings or the Caddy module, because they never checked the ticket;
+  - open a WebSocket with just a session id, and repeat the connection salt to force AES-GCM nonce
+    reuse or replay an old connection. `Attest-WS-Salt` is gone.
+- **Resumption tickets no longer reuse nonces after a restart (AUD-02).** The counter was saved only on
+  rotation. Each ticket now has its own key. Old tickets are refused and clients do a full handshake.
+- **⚠️ BREAKING: Azure MAA and Intel Trust Authority verifiers rewritten (AUD-03).** They could not
+  parse the services' real signing keys, looked for claims under wrong names, and accepted a token that
+  did not mention debug mode. They now check the session binding, debug flag, measurement and TCB
+  status, and nothing passes until you list the measurements you trust. `new` is now `try_new`.
+- **0-RTT tickets are used up only after the request is authenticated (AUD-04).** Anyone who saw a
+  ticket could invalidate it.
+- **State files fail closed (AUD-05).** A damaged `FileReplayGuard` or `FileNonceSequence` file, or a
+  nonce file deleted while in use, restarted the count. All three are errors now, and
+  `FileReplayGuard::new` returns a `Result`.
+- **JSON handshakes return the server's evidence (AUD-06).** The C library, ingress and nginx module
+  left out the TEE quote, so their clients had nothing to verify.
+- **nginx and Caddy modules (AUD-07).** nginx used request memory from another thread. Caddy sent
+  plaintext if a backend flushed or hijacked the connection, ignored unknown options, and sealed
+  oversized responses cut short. The Envoy filter let clients set `X-OpenHTTPA-Proxied` themselves.
+- **Federation manifests (AUD-08).** An older signed manifest can no longer replace a newer one, a
+  quorum of zero trusts nothing, and an unknown debug status counts as debug.
+- **A malicious server could crash the client** with an absurd `Attest-Expires` value (AUD-09).
+- **⚠️ BREAKING: removed `with_bypass` from the LLM client (AUD-11).** It was documented as test-only,
+  but it was public in release builds and sent prompts unencrypted to `127.0.0.1:8080`.
+- **Provenance is labelled as what it is (AUD-10).** `Attest-Provenance` entries were documented as
+  signed, but nothing signs or checks them. Admission policies now see them as
+  `unverified_provenance`. **Rego policies that read `input.provenance` must be changed.**
+- **⚠️ BREAKING: removed `openhttpa-contract`.** `OpenHttpaOracleVerifier.sol` checked only field
+  lengths and a prefix, never the quote or the ZK receipt, then returned `true`, so anyone could forge
+  a verified payload. On-chain verification is now out of scope. **Stop relying on any deployed copy.**
+- **Client attestation works with real hardware.** The server passed client quotes to the verifier
+  without their report data, so every TDX, SEV-SNP and MAA verifier refused them. Mock verifiers
+  don't check it, which hid the problem. The server now fills it in from its own transcript.
+- **⚠️ BREAKING: NVIDIA GPU attestation is real now.** Release builds of `NvidiaGpuTeeProvider`
+  needed an outside agent that we never shipped, and `NvidiaRemoteVerifier` spoke an old API at an old
+  address, so no real GPU could pass. The provider now reads evidence from the NVIDIA driver, and the
+  verifier uses NVIDIA's current service. Tested on an H100 in a GCP TDX guest. `NvidiaGpuEvidence`
+  has new fields, `NvidiaRemoteVerifier::new` takes no arguments, and `NvidiaGpuVerifier`, which could
+  only check mock quotes, is gone.
+- **A GPU quote alone is never enough.** Clients and servers refuse a quote set without a CPU TEE quote,
+  and `detect_best_provider` no longer prefers a GPU over the CPU TEE.
+- **Clients can require server quote types.** Without `required_server_quote_types`, a server could leave
+  out its GPU quote and still be accepted on the CPU quote.
+- **TDX quotes contain the requested report data.** The provider passed hex to a library that expects
+  base64, so quotes were bound to other bytes and verification failed. It now uses the kernel's
+  `configfs-tsm` interface, which needs Linux 6.7 or later, and the `tdx_attest` dependency is gone.
+  `TdxTeeProvider::derive_key` always reports that TDX has no sealing key.
+- **⚠️ BREAKING: ZK proofs are not accepted as TEE evidence.** The guest committed
+  `is_valid = true` without verifying the quote, discarded its one signature check, and took the
+  DCAP root certificate and TCB data from the prover. A journal layout mismatch happened to stop
+  such proofs from decoding. The guest now commits `is_valid = false`, the layouts match, the
+  unsound verifier code is gone, and `ZkVerifier` reports why it rejects. The guest image ID changes.
+- `ZkVerifier` ignores `RISC0_DEV_MODE`, which makes fake receipts verify, in release builds.
+- **⚠️ BREAKING: only implemented cipher suites are negotiated.** The handshake always ran
+  X25519 + ML-KEM-768, but the server also negotiated `P384_ML_KEM1024_AES256GCM_SHA384` by
+  default, and any suite it was configured with, recording a suite the session did not use.
+  `P384_ML_KEM1024_AES256GCM_SHA384` now runs P-384 + ML-KEM-1024 (see Added). Classical suites
+  have no key exchange here: `CipherSuite::preferred_list` omits them, `AtHsExecutor` drops them
+  with an error log, and preflight advertises exactly what the executor accepts (it used to
+  advertise the classical `X25519_AES256GCM_SHA384`). Clients that offer only classical suites, or
+  that offer the P-384 suite with an X25519 key share, are refused. Transcript layout, combiner
+  and key schedule are unchanged, and so is the default suite.
+- **⚠️ BREAKING (ADR-007): removed Encrypted Hello.** It never hid anything: no client sent it, its key
+  could not be authenticated, and the server discarded the inner headers. `Attest-Encrypted-Hello`,
+  `EncryptedHelloPayload`, `openhttpa_crypto::hpke` and `with_hpke_key` are gone. Transcript and key
+  schedule are unchanged. The docs now say who can see handshake metadata.
+- **⚠️ BREAKING: removed `TpmVerifier`.** It fetched the key that signs a quote from a URL named in
+  that quote and never authenticated the key. No provider could produce such quotes. A `Tpm` quote
+  now has no verifier and is refused.
+- `openhttpa-ingress` is documented as an experimental skeleton. Its handshake response carries
+  neither the server's key share nor its evidence, so no client can complete a session with it.
+- The release workflow runs only for version tags. It ran for every tag starting with `v`, so pushing
+  an audit tag such as `vv-2026-12-22` would have published packages.
+- Updated Next.js to 16.5.3 in the agent demo; 16.4.0 had critical remote code execution
+  advisories (GHSA-2464-fhr4-w9xw, GHSA-673q-mjm6-r5xr).
+- Updated `ark-crypto-primitives` to 0.5.1 (RUSTSEC-2026-0664, reached through `risc0-groth16`).
+- **Formal V&V audit 2026-12-09 (VV-01 … VV-08):**
+  - **⚠️ BREAKING (ADR-006, VV-08): 0-RTT flights use salted fresh keys, fresh counters and their
+    own `AtbId`.** `Rtt0ResumptionMiddleware` restored a ticket's original keys and counters when no
+    salt was sent, reusing AES-GCM nonces already used by the live session; it now requires the
+    salt and both peers derive the flight via `DurableSessionState::begin_rtt0`.
+    `HttpaClient::trusted_request_0rtt` derived its keys from `SHA-384(ticket)` (public) and could
+    not interoperate; it now takes the parent session, uses its resumption master secret, sends the
+    ticket and salt, and refuses unsafe methods. Tickets are single-use by ticket digest.
+  - **VV-01**: `LocalReplayGuard::check_and_accept` checked the overlap and active Bloom filters
+    under separate locks, so a replay racing `rotate()` could be accepted twice; both filters now sit
+    behind one lock. `accept()` inserted the bare nonce while `check()` looked up `key ‖ 0x00 ‖ nonce`,
+    so nonces committed via `accept()` were never detected; all operations share one encoder.
+  - **VV-02**: the rotation guidance ("every `ttl / 2`") re-opened the replay window for still-valid
+    tickets; the interval must be at least the ticket lifetime (documented on `LocalReplayGuard`).
+  - **VV-05**: `AtbRegistry::insert` counted the replacement of an existing `AtbId` as a new live
+    session, leaking capacity until the registry reported "full".
+  - **VV-06**: the client accepted an `Attest-Random` shorter than 32 bytes (padding with zeros) and
+    did not check that the server's selected suite and version were among those offered.
+  - **VV-03 / VV-04**: `formal/handshake.pv` was vacuous (no role ever reached acceptance) and
+    `formal/replay_guard.pv` could not prove its queries. Both were rewritten; `handshake.pv` now
+    covers AtHS, TrR, ticket issuance and 0-RTT against a harvest-now-decrypt-later quantum
+    adversary, and `formal/check.sh` (used by `make formal`) fails unless every security query is
+    proven and every `sanity_*` reachability query is reachable.
+  - **VV-07**: `formal/handshake.spthy`'s `Perfect_Forward_Secrecy` lemma was weaker than secrecy
+    and `Mutual_Authentication` was false as stated; both are replaced by standard statements.
+    `formal/TAMARIN.md` no longer reports unreproduced results.
+  - **VV-10 (dependencies)**: `serde_json` 1.0.157 (RUSTSEC-2026-0649/0650/0659), `url` 2.5.9
+    (RUSTSEC-2026-0592), un-yanked `serde` 1.0.230 and `pin-project-lite` 0.2.19, `postcard` 1.2.0;
+    `openhttpa-llm` moves to `candle-core` 0.11.1, which drops the vulnerable `zip` 7 (RUSTSEC-2026-0367,
+    -0368, -0369, -0429, -0545, -0546, -0547, -0548). Advisories with no semver-compatible fix
+    (`crypto-bigint` 0.5, `curve25519-dalek` 4 AVX-512, `ruzstd` 0.7) and the unmaintained
+    `chrono`/`chrono-tz`/`unsafe-libyaml` (via `regorus`) are triaged with reasons in
+    `deny.toml` and `.cargo/audit.toml`; `cargo audit` and `cargo deny check` pass.
+
 - **Comprehensive Production-Readiness Security Audit (AUD-01 through AUD-17)**:
   - **Fail-closed attestation & TEE**: `TpmVerifier` now enforces `qudd == report_data` and fails closed on signature errors; `TpmTeeAdapter` fails closed until real `tss-esapi` quoting is wired; `FederatedVerifier` verifies ML-DSA-65 signatures over canonical manifest bytes, deduplicates quorum validators, and forbids `InsecureSkipSignatureCheck` in release builds; `MockTeeProvider` hardware guard now covers `QuoteType::AwsNitro`; `VerificationResult::reject_debug_builds` checks composite `secondary` quotes recursively; `verify_signed_eat` enforces `claims.exp`.
-  - **Cryptographic & replay hardening**: `attested_ws_upgrade` derives per-connection HKDF-SHA384 WebSocket subkeys/IVs with a fresh 16-byte CSPRNG `Attest-WS-Salt` to prevent AEAD nonce reuse; `OpenHttpaServerBuilder::new()` generates a CSPRNG default challenge HMAC key instead of `[0u8; 32]`; `NonceManager::next_send_nonce` and `TicketKey::try_next_nonce` use overflow-checked CAS loops; `FileNonceStorage` adds mutex serialization, `sync_all()`, and fail-closed `load()`; `AttestSession::with_keys_for_trr` defers `StrictMonotonic` state commit until after authentication; `Rtt0ResumptionMiddleware` returns `401`/`425` immediately on invalid/replayed tickets and scopes `LocalReplayGuard` keys by `atb_id`; `ReplayGuard` fixes 32-bit truncation; `hpke` and `ticket` buffers are zeroized; `SessionKeyMaterial` redacts `Debug` output; `OpenHttpaClientBuilder` defaults `strict_attestation` to `true`.
+  - **Cryptographic & replay hardening**: `OpenHttpaServerBuilder::new()` generates a CSPRNG default challenge HMAC key instead of `[0u8; 32]`; `NonceManager::next_send_nonce` uses an overflow-checked CAS loop; `FileNonceStorage` adds mutex serialization, `sync_all()`, and fail-closed `load()`; `AttestSession::with_keys_for_trr` defers `StrictMonotonic` state commit until after authentication; `Rtt0ResumptionMiddleware` returns `401`/`425` immediately on invalid/replayed tickets and scopes `LocalReplayGuard` keys by `atb_id`; `ReplayGuard` fixes 32-bit truncation; `hpke` and `ticket` buffers are zeroized; `SessionKeyMaterial` redacts `Debug` output; `OpenHttpaClientBuilder` defaults `strict_attestation` to `true`.
   - **Services, FFI, DoS & supply chain**: Hardened `openhttpa-oracle` SSRF (no redirects, DNS IP validation, IPv4-mapped IPv6 checks, 10 MiB response cap), `openhttpa-zk` (fail-closed release verification without `zk` feature, 4 MiB bincode cap), `openhttpa-agent-server` (release posture/auth fail-closed), `openhttpa-fabric` (enclave-scoped AIQL cache key, full-delta quote binding), `openhttpa-server` (dynamic Rego inputs, bounded WS/rate-limiter/stream), `openhttpa-client` (16 MiB stream frame cap), `openhttpa-transport` (default timeouts), `openhttpa-llm` (no raw prompt logging), `openhttpa-telemetry` (no panics in tracing layer), `bindings/{c,java,python,nodejs}` (null checks, `catch_unwind`, `.try_build()`), `modules/{nginx,caddy}` (saved body filter chain, bounds checks, hex-decoded decrypt), `.github/workflows/{ci,release}.yml` (fork-PR self-hosted guard, env var casing), `docs/ietf/draft-openhttpa-protocol-02.md` (HKDF `0x00` delimiter and AHL `6::query` alignment), and updated 29 crates in `Cargo.lock` (resolving 15 RustSec advisories and yanked `risc0` crates).
 
 - **⚠️ BREAKING (ADR-005): ML-DSA-65 identity signatures use FIPS 204 context strings.** The
@@ -204,6 +358,9 @@ is still allowed (for unauthenticated modes).
 
 ### Added
 
+- **P-384 + ML-KEM-1024 key exchange** for `P384_ML_KEM1024_AES256GCM_SHA384` (`0x0002`):
+  `HybridKemPair::generate_for(suite)`, `MlKemPair::generate_1024()` and
+  `OpenHttpaClientBuilder::cipher_suite(suite)`. Servers accept it by default; clients opt in.
 - `openhttpa-fabric` crate for distributed memory synchronization and integration with mesh node via MCP tools.
 - Auto-attestation with hardware TEE federation and optional ZAA compression support.
 - Configurable policy engine with namespace, debug, and keyword intent enforcement.
@@ -218,6 +375,8 @@ is still allowed (for unauthenticated modes).
 
 ### Changed
 
+- The server picks the protocol version in its own order of preference, as it does the cipher suite.
+- New demo site.
 - Implemented A2A handshake logic and migrated trait definitions to use native async functions.
 - Replaced `innerHTML` with DOM API elements in session list rendering to improve security and performance.
 - Improved security for PSK storage and added comprehensive unit tests across transportation, attestation, and middleware modules.
@@ -235,6 +394,31 @@ is still allowed (for unauthenticated modes).
 - `CONTRIBUTING.md` — Added Wire-Format Versioning policy.
 
 ---
+
+### Fixed
+
+- **The Java and .NET bindings build and have working tests (AUD-30).** Their tests, examples and README used a
+  constructor argument that neither class has, and the .NET project could not be compiled.
+- MCP `tools/list` returns `inputSchema`, as MCP specifies, instead of `input_schema`.
+- ML-DSA-65 evidence tokens name the right COSE algorithm (-49). They said -46, which is HSS/LMS.
+- `make example-*` works again for the LLM, federation, GPU, orchestration and oblivious examples, and
+  mock SEV-SNP quotes verify.
+- Docker images build again. Their Rust base images (1.88 and 1.91) were older than the workspace
+  MSRV and than `cargo-chef` needs. `deploy/tee-ingress` moves from Debian bullseye to bookworm.
+- The agent demo no longer claims that it verified the server's TEE. It waited one second and logged
+  "verified against Intel PCK" for a mock quote; it now says that the quote is simulated and unchecked.
+- `tests/integration/tests/tee_hardware.rs`: quote, tamper and mutual handshake tests for a real TDX or
+  SEV-SNP guest (feature `tee-hardware`, ignored by default).
+- Browser tests: the 0-RTT test sends the salt that ADR-006 requires, and also checks that a missing
+  salt and a reused ticket are refused.
+- The demo no longer shows "Hardware Verified" when it runs on mock attestation: `/api/status` and
+  `/health` reported `is_mock: false` because the mock is relabelled as TDX for the composite view.
+- The demo backend image starts again. It was a release build, and release builds refuse mock
+  attestation; it now uses the optimized dev profile.
+- `Dockerfile.prod` now starts: it ran a glibc backend on Alpine, nginx could not write its PID file
+  as a non-root user, and nginx and the backend were configured for the same port.
+- `openhttpa-server` compiles again with the `mesh` feature, so the `AtHS` policy-engine gate is
+  usable. `make clippy` and `make test` now cover the `fabric`, `mesh` and `a2a` server features.
 
 ## [0.1.0] — 2026-05-05 (Pre-release baseline)
 

@@ -58,7 +58,7 @@ struct SwarmRouter {
 
 struct SwarmTransport {
     router: Arc<SwarmRouter>,
-    sessions: Arc<DashMap<String, openhttpa_crypto::hkdf::SessionKeys>>,
+    sessions: Arc<DashMap<String, openhttpa_core::session::AttestSession>>,
 }
 
 impl openhttpa_transport::connection::AttestTransport for SwarmTransport {
@@ -85,69 +85,62 @@ impl openhttpa_transport::connection::AttestTransport for SwarmTransport {
                 let client_share: openhttpa_core::handshake::ClientKeyShare =
                     serde_json::from_slice(&client_hdrs.key_shares_json).unwrap();
 
-                let server_pair =
-                    openhttpa_crypto::key_exchange::HybridKemPair::generate().unwrap();
-                let server_pub = server_pair.public_key_share();
-                let client_ks = openhttpa_crypto::key_exchange::KeyShare {
-                    ecdhe_public: client_share.ecdhe_public.clone(),
-
-                    mlkem_public: client_share.mlkem_public.clone(),
-                };
-                let (ss, ct) = server_pair.server_combine(&client_ks).unwrap();
-
-                let server_random: [u8; 32] = [0xEE; 32];
-                let mut client_random = [0u8; 32];
-                client_random.copy_from_slice(&client_hdrs.random);
-
-                use sha2::Digest;
-                let mut hasher = sha2::Sha384::new();
-                hasher.update(client_random);
-                if let Some(ref c) = client_hdrs.challenge {
-                    hasher.update(c);
+                let mut challenge = [0u8; 48];
+                if let Some(c) = &client_hdrs.challenge {
+                    let len = c.len().min(48);
+                    challenge[..len].copy_from_slice(&c[..len]);
                 }
-                hasher.update(&client_hdrs.key_shares_json);
-                hasher.update(server_random);
-                hasher.update(
-                    serde_json::to_vec(&openhttpa_core::handshake::ServerKeyShare {
-                        ecdhe_public: server_pub.ecdhe_public.clone(),
-                        mlkem_ciphertext: ct.clone(),
-                        signature_alg: Some(openhttpa_core::handshake::SIG_ALG_ML_DSA_65),
-
-                        mlkem_public: server_pub.mlkem_public.clone(),
-                    })
-                    .unwrap(),
+                let client_random: [u8; 32] = client_hdrs.random.clone().try_into().unwrap();
+                let (cipher_suite, version, server_share, hs) =
+                    openhttpa_core::handshake::AtHsExecutor::with_config(
+                        vec![],
+                        vec![],
+                        false,
+                        true,
+                    )
+                    .execute_server(
+                        &openhttpa_core::handshake::AtHsRequest {
+                            client_suites: &client_hdrs.cipher_suites,
+                            client_versions: &client_hdrs.versions,
+                            client_offer: &openhttpa_headers::transcript::offer_hash(
+                                &client_hdrs.cipher_suites,
+                                &client_hdrs.versions,
+                            ),
+                            client_random: &client_random,
+                            client_challenge: &challenge,
+                            client_share: &client_share,
+                            client_quotes: &[],
+                            atb_ttl_secs: 3600,
+                            provenance: None,
+                        },
+                        Some(&openhttpa_tee::mock::MockTeeProvider::default()),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let base_id = hs.atb_id.clone();
+                self.sessions.insert(
+                    base_id.to_string(),
+                    openhttpa_core::session::AttestSession::new(
+                        base_id.clone(),
+                        cipher_suite,
+                        openhttpa_proto::ProtocolVersion::V2,
+                        hs.session_keys.clone(),
+                        std::time::Instant::now() + std::time::Duration::from_secs(3600),
+                        openhttpa_core::session::ReplayStrategy::default(),
+                        None,
+                    ),
                 );
-                let transcript_hash = hasher.finalize();
-
-                let keys =
-                    openhttpa_crypto::hkdf::SessionKeys::derive(ss.as_bytes(), &transcript_hash)
-                        .unwrap();
-                let base_id = openhttpa_proto::AtbId::new();
-                self.sessions.insert(base_id.to_string(), keys);
 
                 let resp_hdrs = openhttpa_headers::attest_headers::AtHsResponseHeaders {
-                    cipher_suite: openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384,
-                    random: server_random.to_vec(),
-                    key_share_json: serde_json::to_vec(
-                        &openhttpa_core::handshake::ServerKeyShare {
-                            ecdhe_public: server_pub.ecdhe_public,
-                            mlkem_ciphertext: ct,
-                            signature_alg: Some(openhttpa_core::handshake::SIG_ALG_ML_DSA_65),
-
-                            mlkem_public: server_pub.mlkem_public,
-                        },
-                    )
-                    .unwrap(),
+                    cipher_suite,
+                    random: hs.server_random.to_vec(),
+                    key_share_json: serde_json::to_vec(&server_share).unwrap(),
                     base_id,
-                    version: openhttpa_proto::ProtocolVersion::V2,
+                    version,
                     expires_secs: 3600,
-                    quotes: vec![openhttpa_proto::AttestQuote {
-                        collateral_uris: vec![],
-                        quote_type: openhttpa_proto::QuoteType::Mock,
-                        format: Default::default(),
-                        raw: bytes::Bytes::from_static(b"mock-quote"),
-                        qudd: bytes::Bytes::from_static(&[0u8; 64]),
-                    }],
+                    quotes: hs.server_quotes.clone(),
                     secrets: vec![],
                     cargo: None,
                     ticket_resumption: None,
@@ -177,37 +170,21 @@ impl openhttpa_transport::connection::AttestTransport for SwarmTransport {
             })?;
 
             let base_id_str = req.headers.get("Attest-Base-ID").unwrap().to_str().unwrap();
-            let keys = self.sessions.get(base_id_str).unwrap();
-
-            let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-            aad.extend_from_slice(base_id_str.as_bytes());
-
+            let session = self.sessions.get(base_id_str).unwrap();
+            let request = openhttpa_headers::decode_attest_ticket(&req.headers)
+                .unwrap()
+                .nonce;
             let body_bytes = openhttpa_transport::connection::to_bytes(req.body, usize::MAX)
                 .await
                 .unwrap();
-            let mut body_ciphertext = hex::decode(
+            let body_ciphertext = hex::decode(
                 serde_json::from_slice::<serde_json::Value>(&body_bytes).unwrap()["ciphertext"]
                     .as_str()
                     .unwrap(),
             )
             .unwrap();
-            let mut req_nonce = [0u8; 12];
-            req_nonce.copy_from_slice(&keys.client_write_iv);
-            // We assume counter 1 for the first request in simulation
-            let req_count_bytes = 1u64.to_be_bytes();
-            for (i, b) in req_count_bytes.iter().enumerate() {
-                req_nonce[4 + i] ^= b;
-            }
-            let req_aead_nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&req_nonce).unwrap();
-            let req_key = openhttpa_crypto::aead::AeadKey::new(
-                openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                &keys.client_write_key,
-            )
-            .unwrap();
-            let req_plaintext = req_key
-                .open_in_place(&req_aead_nonce, &aad, &mut body_ciphertext)
-                .unwrap();
-            let req_json: serde_json::Value = serde_json::from_slice(req_plaintext).unwrap();
+            let req_plaintext = session.open_request(request, body_ciphertext).unwrap();
+            let req_json: serde_json::Value = serde_json::from_slice(&req_plaintext).unwrap();
 
             let json_rpc_res = if uri_str.contains("aggregator") {
                 if req_json["method"] == "get_pi" {
@@ -231,30 +208,16 @@ impl openhttpa_transport::connection::AttestTransport for SwarmTransport {
                 })
             };
 
-            let mut data = serde_json::to_vec(&json_rpc_res).unwrap();
+            let data = serde_json::to_vec(&json_rpc_res).unwrap();
 
-            let counter = 1u64; // In a real mock we'd track this, but 1 is fine for a single response
-            let mut nonce_bytes = [0u8; 12];
-            nonce_bytes.copy_from_slice(&keys.server_write_iv);
-            let count_bytes = counter.to_be_bytes();
-            for (i, b) in count_bytes.iter().enumerate() {
-                nonce_bytes[4 + i] ^= b;
-            }
-            let aead_nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&nonce_bytes).unwrap();
-
-            let key = openhttpa_crypto::aead::AeadKey::new(
-                openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                &keys.server_write_key,
-            )
-            .unwrap();
-            key.seal_in_place(&aead_nonce, &aad, &mut data).unwrap();
-
+            let (nonce, data) = session.seal_response(request, &data).unwrap();
             Ok(openhttpa_transport::connection::TransportResponse {
                 status: http::StatusCode::OK,
                 headers: http::HeaderMap::new(),
                 body: openhttpa_transport::connection::full_body(
                     serde_json::to_vec(&json!({
-                        "ciphertext": hex::encode(data)
+                        "nonce": nonce,
+                    "ciphertext": hex::encode(data)
                     }))
                     .unwrap(),
                 ),

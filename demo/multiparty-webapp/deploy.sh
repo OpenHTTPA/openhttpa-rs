@@ -19,7 +19,7 @@ docker build -t ${IMAGE_NAME}:${TAG} -f demo/multiparty-webapp/Dockerfile.prod .
 
 echo ""
 echo "✅ Build complete!"
-echo "To run locally: docker run -p 3001:80 ${IMAGE_NAME}:${TAG}"
+echo "Needs an Intel TDX guest. To run: docker run --device /dev/tdx_guest -p 3001:8080 ${IMAGE_NAME}:${TAG}"
 echo ""
 echo "Next steps:"
 echo "1. Tag the image for your registry: docker tag ${IMAGE_NAME}:${TAG} your-registry.com/${IMAGE_NAME}:${TAG}"

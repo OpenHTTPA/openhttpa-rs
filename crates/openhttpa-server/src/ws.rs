@@ -19,6 +19,7 @@
 //! ← GET /ws
 //!   Upgrade: websocket
 //!   Attest-Base-ID: <atb-id>             (session lookup)
+//!   Attest-Ticket: <ticket>              (MAC over the request, used once)
 //!                                         → 101 Switching Protocols
 //! ← Binary WS frames (nonce || ciphertext)
 //!                                         → Binary WS frames (nonce || ciphertext)
@@ -45,16 +46,27 @@
 //! └───────────────────────────────────────────────┘
 //! ```
 //!
-//! The AEAD **Additional Authenticated Data (AAD)** is the 16-byte raw bytes
-//! of the `AtbId` UUID.  This cryptographically binds every frame to the
-//! authenticated session, preventing cross-session splicing attacks.
+//! The AEAD **Additional Authenticated Data (AAD)** is `"openhttpa:"` followed
+//! by the `AtbId` string.
 //!
-//! ## Key directions
+//! ## Keys
 //!
-//! | Direction       | Key material               |
-//! |-----------------|----------------------------|
-//! | Client → Server | `session.client_write_key` + `client_write_iv` |
-//! | Server → Client | `session.server_write_key` + `server_write_iv` |
+//! The upgrade is a trusted request like any other: its ticket proves that the
+//! client holds the session, and its request number is never accepted twice.
+//! Both directions get their own key and IV for this connection:
+//! `HKDF-SHA384(salt = request number, ikm = master_secret)`. No two
+//! connections share a key, whatever the client sends.
+//!
+//! Frames carry consecutive counters starting at 1, so a dropped, repeated or
+//! reordered frame is an error. The WebSocket *close* is not authenticated: if
+//! it matters that nothing was cut off at the end, say goodbye in a message.
+//!
+//! ## Browsers
+//!
+//! Browsers can't set headers on a WebSocket. They offer two subprotocols
+//! instead, [`WS_SUBPROTOCOL`] and
+//! `openhttpa.ticket.<atb-id>.<Attest-Ticket in base64url without padding>`.
+//! The server answers with the first one, so the ticket stays out of URLs.
 //!
 //! ## Example — echo server
 //!
@@ -85,6 +97,7 @@
 //!     .with_state(state);
 //! ```
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use axum::{
@@ -95,9 +108,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use tracing::{debug, instrument, warn};
+use futures::stream::{SplitSink, SplitStream};
+use futures::{SinkExt as _, StreamExt as _};
+use http::request::Parts;
+use tokio::sync::mpsc;
+use tracing::{debug, instrument};
 
 use openhttpa_crypto::aead::{AeadAlgorithm, AeadError, AeadNonce, BoundAeadKey};
+use openhttpa_headers::record::{self, BULK_BYTES, FRAME_INTERVAL, FRAMES_PER_BURST};
 use openhttpa_proto::{AtbId, CipherSuite};
 
 use crate::atb_registry::AtbRegistry;
@@ -110,7 +128,7 @@ const MSG_TEXT: u8 = 0x00;
 const MSG_BINARY: u8 = 0x01;
 
 /// Minimum possible length for an encrypted WebSocket frame (nonce + type + tag).
-const MIN_FRAME: usize = 12 + 1 + 16;
+const MIN_FRAME: usize = 12 + record::PADDING_BLOCK + 16;
 
 // ─── Public errors ─────────────────────────────────────────────────────────────
 
@@ -126,6 +144,10 @@ pub enum WsError {
     #[error("nonce replay detected")]
     NonceReplay,
 
+    /// A frame before this one never arrived.
+    #[error("a preceding frame is missing")]
+    FrameMissing,
+
     /// AEAD authentication failed — frame was tampered with or keys are wrong.
     #[error("AEAD authentication failed: {0}")]
     AeadOpen(#[from] AeadError),
@@ -137,6 +159,14 @@ pub enum WsError {
     /// An unknown message type prefix byte was found inside the plaintext.
     #[error("unknown message type byte: {0:#04x}")]
     UnknownType(u8),
+
+    /// The decrypted message is not padded as ADR-009 requires.
+    #[error("message is not padded")]
+    Padding,
+
+    /// The decrypted frame is not a list of messages.
+    #[error("malformed message")]
+    Malformed,
 
     /// UTF-8 decoding failed on a frame tagged as text.
     #[error("text frame contains invalid UTF-8: {0}")]
@@ -221,18 +251,14 @@ impl<H: AttestWsHandler> AttestWsState<H> {
 
 /// Axum handler that upgrades an HTTP request to an attested WebSocket.
 ///
-/// # Required request headers
-///
-/// | Header            | Value                         |
-/// |-------------------|-------------------------------|
-/// | `Upgrade`         | `websocket`                   |
-/// | `Attest-Base-ID`  | UUID of an active `AtB` session |
+/// The request needs an `Attest-Base-ID` and an `Attest-Ticket`, as headers or
+/// as a subprotocol (see the [module docs](self)).
 ///
 /// # Responses
 ///
 /// * `101 Switching Protocols` — upgrade succeeded.
-/// * `401 Unauthorized` — `Attest-Base-ID` is missing, invalid, or expired.
-/// * `400 Bad Request` — `Attest-Base-ID` present but not a valid UUID.
+/// * `401 Unauthorized` — no live session, or the ticket is missing, was used
+///   before or belongs to another request.
 ///
 /// ```rust,no_run
 /// use axum::{Router, routing::get};
@@ -252,58 +278,40 @@ impl<H: AttestWsHandler> AttestWsState<H> {
 /// ```
 #[instrument(skip_all, name = "handler.ws_upgrade")]
 pub async fn attested_ws_upgrade<H: AttestWsHandler>(
-    ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AttestWsState<H>>>,
-    headers: HeaderMap,
+    ws_upgrade: WebSocketUpgrade,
+    mut parts: Parts,
 ) -> Response {
-    use openhttpa_headers::HDR_ATTEST_BASE_ID;
     const MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-    // 1. Extract and validate the Attest-Base-ID header.
-    let atb_id: AtbId = match headers
-        .get(&*HDR_ATTEST_BASE_ID)
+    headers_from_subprotocol(&mut parts.headers);
+    let session = parts
+        .headers
+        .get(&*openhttpa_headers::HDR_ATTEST_BASE_ID)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
-    {
-        Some(id) => id,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                "Attest-Base-ID header missing or invalid",
-            )
-                .into_response();
-        }
-    };
-
-    // 2. Look up the session.
-    let Some(session) = state.registry.get(&atb_id) else {
+        .and_then(|s| s.parse::<AtbId>().ok())
+        .and_then(|id| state.registry.get(&id));
+    let Some(session) = session else {
         return (StatusCode::UNAUTHORIZED, "AtB session not found or expired").into_response();
     };
-
-    // 3. Derive unique per-WebSocket AEAD subkeys via HKDF-SHA384.
-    //    If the peer supplied a valid 16-byte hex `Attest-WS-Salt` header (e.g.
-    //    browser WebSocket clients that cannot read custom 101 response headers),
-    //    bind to it; otherwise generate a fresh 16-byte CSPRNG salt.
-    let client_salt: Option<[u8; 16]> = headers
-        .get("attest-ws-salt")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| hex::decode(s.trim()).ok())
-        .and_then(|b| <[u8; 16]>::try_from(b).ok());
-
-    let subkeys = match derive_ws_subkeys(&session, &atb_id, client_salt) {
-        Ok(v) => v,
-        Err(err) => return err.into_response(),
+    let request = match crate::extractors::verify_ticket(&parts, &session) {
+        Ok(request) => request,
+        Err(refusal) => return refusal,
+    };
+    let Ok(subkeys) = derive_ws_subkeys(&session, request) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to derive WebSocket keys",
+        )
+            .into_response();
     };
 
     let handler = Arc::clone(&state.handler);
-    let atb_id_clone = atb_id;
+    let atb_id = session.id();
+    debug!(%atb_id, "upgrading to attested WebSocket");
 
-    debug!(%atb_id_clone, "upgrading to attested WebSocket");
-
-    // 4. Perform the HTTP → WebSocket upgrade with bounded frame/message sizes (16 MiB)
-    //    and return `Attest-WS-Salt` so the peer derives the matching per-WS subkeys.
-    let ws_salt_hex = subkeys.salt_hex;
-    let mut resp = ws_upgrade
+    ws_upgrade
+        .protocols([WS_SUBPROTOCOL])
         .max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
@@ -313,17 +321,38 @@ pub async fn attested_ws_upgrade<H: AttestWsHandler>(
                 subkeys.inbound_key,
                 subkeys.inbound_iv,
                 subkeys.algorithm,
-                &atb_id_clone,
+                &atb_id,
             );
             handler.handle(ws_session).await;
-        });
-    if let Ok(hdr_val) = axum::http::HeaderValue::from_str(&ws_salt_hex) {
-        resp.headers_mut().insert(
-            axum::http::header::HeaderName::from_static("attest-ws-salt"),
-            hdr_val,
-        );
+        })
+}
+
+/// The subprotocol the server selects for clients that offer any.
+pub const WS_SUBPROTOCOL: &str = "openhttpa";
+const TICKET_SUBPROTOCOL: &str = "openhttpa.ticket.";
+
+/// Turn a ticket offered as a subprotocol into the headers it stands for.
+fn headers_from_subprotocol(headers: &mut HeaderMap) {
+    let offered = headers
+        .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .find_map(|p| p.trim().strip_prefix(TICKET_SUBPROTOCOL)?.split_once('.'));
+    let Some((base_id, ticket)) = offered else {
+        return;
+    };
+    let mut ticket = ticket.replace('-', "+").replace('_', "/");
+    while !ticket.len().is_multiple_of(4) {
+        ticket.push('=');
     }
-    resp
+    if let (Ok(base_id), Ok(ticket)) = (
+        http::HeaderValue::from_str(base_id),
+        http::HeaderValue::from_str(&ticket),
+    ) {
+        headers.insert(&*openhttpa_headers::HDR_ATTEST_BASE_ID, base_id);
+        headers.insert(&*openhttpa_headers::HDR_ATTEST_TICKET, ticket);
+    }
 }
 
 struct WsSubkeys {
@@ -331,87 +360,43 @@ struct WsSubkeys {
     inbound_key: BoundAeadKey,
     inbound_iv: [u8; 12],
     algorithm: AeadAlgorithm,
-    salt_hex: String,
 }
 
-/// Derive unique per-WebSocket AEAD subkeys via HKDF-SHA384 using a fresh
-/// 16-byte CSPRNG salt so WebSocket frames never reuse `(key, iv, counter)`
-/// nonces with HTTP `TrR` requests or other WS upgrades on the same `AtbId`.
+/// Derive the keys of the connection opened by request number `request`.
 fn derive_ws_subkeys(
     session: &openhttpa_core::session::AttestSession,
-    atb_id: &AtbId,
-    client_salt: Option<[u8; 16]>,
-) -> Result<WsSubkeys, (StatusCode, &'static str)> {
-    let ws_salt = if let Some(salt) = client_salt {
-        salt
-    } else {
-        let mut generated = [0u8; 16];
-        if openhttpa_crypto::rand::SecureRandom::fill(
-            &openhttpa_crypto::rand::SystemRandom::new(),
-            &mut generated,
-        )
-        .is_err()
-        {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "CSPRNG failure while deriving WebSocket subkeys",
-            ));
-        }
-        generated
-    };
-    let ws_salt_hex = hex::encode(ws_salt);
+    request: u64,
+) -> Result<WsSubkeys, WsError> {
+    let failed = |e: &dyn std::fmt::Display| WsError::AeadSeal(e.to_string());
     let algorithm = cipher_suite_to_aead(session.state().cipher_suite);
-
-    let keys_result = session.peek_keys(|keys| -> Result<_, openhttpa_crypto::hkdf::HkdfError> {
-        let expander =
-            openhttpa_crypto::hkdf::HkdfExpander::extract_sha384(&ws_salt, &keys.master_secret)?;
-        let swk = expander.expand(b"openhttpa_v2_ws_server_key", 32)?;
-        let cwk = expander.expand(b"openhttpa_v2_ws_client_key", 32)?;
-        let swiv = expander.expand(b"openhttpa_v2_ws_server_iv", 12)?;
-        let cwiv = expander.expand(b"openhttpa_v2_ws_client_iv", 12)?;
-        Ok((swk, cwk, swiv, cwiv))
-    });
-
-    match keys_result {
-        Ok(Ok((swk, cwk, swiv, cwiv))) => {
-            let mut swiv_arr = [0u8; 12];
-            let mut cwiv_arr = [0u8; 12];
-            swiv_arr.copy_from_slice(&swiv.as_bytes()[..12]);
-            cwiv_arr.copy_from_slice(&cwiv.as_bytes()[..12]);
-
-            let Ok(out_key) = BoundAeadKey::new(algorithm, swk.as_bytes(), swiv_arr) else {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to construct outbound WS key",
-                ));
+    session
+        .peek_keys(|keys| {
+            let expander = openhttpa_crypto::hkdf::HkdfExpander::extract_sha384(
+                &request.to_be_bytes(),
+                &keys.master_secret,
+            )
+            .map_err(|e| failed(&e))?;
+            let expand = |label: &[u8], len| expander.expand(label, len).map_err(|e| failed(&e));
+            let bound = |key: &[u8], iv: &[u8]| {
+                let key = expand(key, 32)?;
+                let mut iv_bytes = [0u8; 12];
+                iv_bytes.copy_from_slice(expand(iv, 12)?.as_bytes());
+                BoundAeadKey::new(algorithm, key.as_bytes(), iv_bytes)
+                    .map(|k| (k, iv_bytes))
+                    .map_err(|e| failed(&e))
             };
-            let Ok(in_key) = BoundAeadKey::new(algorithm, cwk.as_bytes(), cwiv_arr) else {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to construct inbound WS key",
-                ));
-            };
-
+            let (outbound_key, _) =
+                bound(b"openhttpa_v2_ws_server_key", b"openhttpa_v2_ws_server_iv")?;
+            let (inbound_key, inbound_iv) =
+                bound(b"openhttpa_v2_ws_client_key", b"openhttpa_v2_ws_client_iv")?;
             Ok(WsSubkeys {
-                outbound_key: out_key,
-                inbound_key: in_key,
-                inbound_iv: cwiv_arr,
+                outbound_key,
+                inbound_key,
+                inbound_iv,
                 algorithm,
-                salt_hex: ws_salt_hex,
             })
-        }
-        Ok(Err(e)) => {
-            warn!(%atb_id, error = %e, "HKDF subkey derivation failed for WS upgrade");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to derive WebSocket subkeys",
-            ))
-        }
-        Err(e) => {
-            warn!(%atb_id, error = %e, "failed to access session keys for WS upgrade");
-            Err((StatusCode::UNAUTHORIZED, "session not in attested state"))
-        }
-    }
+        })
+        .map_err(|e| failed(&e))?
 }
 
 // ─── Session ──────────────────────────────────────────────────────────────────
@@ -430,12 +415,21 @@ fn derive_ws_subkeys(
 ///
 /// ## Anti-replay
 ///
-/// Received nonces are validated via an internal sliding-window counter.
-/// Out-of-order or replayed nonces are rejected with [`WsError::NonceReplay`].
+/// Frame counters must be consecutive. A repeated frame is rejected with
+/// [`WsError::NonceReplay`], a gap with [`WsError::FrameMissing`].
+///
+/// ## Timing
+///
+/// Messages are queued and leave at fixed intervals, see [`FRAME_INTERVAL`]. A
+/// frame holds whatever was queued since the last one. Once something is sent,
+/// frames continue for at least another second, with or without messages in
+/// them, so an observer doesn't see how many messages there were, or when.
 pub struct AttestWsSession {
-    ws: WebSocket,
-    /// Server → Client encryption key (TLS 1.3 XOR nonce construction).
-    outbound: BoundAeadKey,
+    ws: SplitStream<WebSocket>,
+    /// To the task that seals and sends, [`send_paced`].
+    outgoing: mpsc::Sender<Outgoing>,
+    /// Messages of the last frame that [`Self::recv`] hasn't returned yet.
+    received: VecDeque<WsPayload>,
     /// Client → Server decryption key.
     inbound: BoundAeadKey,
     /// The write IV of the *inbound* key, used to extract the counter from
@@ -447,8 +441,7 @@ pub struct AttestWsSession {
     atb_id_bytes: [u8; 16],
     /// Hardened AAD = "openhttpa:" + `base_id_string`.
     aad: Vec<u8>,
-    /// Last seen inbound counter.  Frames must arrive with strictly
-    /// incrementing counters to prevent replay.
+    /// Counter of the last frame accepted.
     last_inbound_counter: u64,
 }
 
@@ -468,9 +461,14 @@ impl AttestWsSession {
         let atb_id_bytes = *atb_id.as_uuid().as_bytes();
         let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
         aad.extend_from_slice(atb_id.to_string().as_bytes());
+        let (sink, ws) = ws.split();
+        // Bounded: a fast sender has to wait for a slow connection.
+        let (outgoing, queue) = mpsc::channel(64);
+        tokio::spawn(send_paced(sink, outbound, aad.clone(), queue));
         Self {
             ws,
-            outbound,
+            outgoing,
+            received: VecDeque::new(),
             inbound,
             inbound_iv,
             algorithm,
@@ -480,31 +478,10 @@ impl AttestWsSession {
         }
     }
 
-    // ── Frame encoding helpers ──────────────────────────────────────────────
-
-    /// Encode a plaintext application payload into an encrypted WS frame.
-    ///
-    /// Wire layout: `[12-byte nonce] || [AES-256-GCM( type_byte || payload )]`
-    fn encode_frame(&self, type_byte: u8, payload: &[u8]) -> Result<Vec<u8>, WsError> {
-        let mut plaintext = Vec::with_capacity(1 + payload.len());
-        plaintext.push(type_byte);
-        plaintext.extend_from_slice(payload);
-
-        let nonce = self
-            .outbound
-            .seal(&self.aad, &mut plaintext)
-            .map_err(|e| WsError::AeadSeal(e.to_string()))?;
-
-        let mut frame = Vec::with_capacity(12 + plaintext.len());
-        frame.extend_from_slice(&nonce.0);
-        frame.extend_from_slice(&plaintext);
-        Ok(frame)
-    }
-
-    /// Decode an encrypted WS frame into a [`WsPayload`].
+    /// Decrypt a frame and queue its messages in `self.received`.
     ///
     /// Wire layout expected: `[12-byte nonce] || [ciphertext+tag]`
-    fn decode_frame(&mut self, frame: &[u8]) -> Result<WsPayload, WsError> {
+    fn decode_frame(&mut self, frame: &[u8]) -> Result<(), WsError> {
         if frame.len() < MIN_FRAME {
             return Err(WsError::FrameTooShort {
                 len: frame.len(),
@@ -516,26 +493,38 @@ impl AttestWsSession {
         let nonce = AeadNonce::from_slice(&frame[..12]).map_err(WsError::AeadOpen)?;
         let counter = extract_counter_from_nonce(&frame[..12], &self.inbound_iv);
 
-        // Strict monotonic counter enforcement (replay + reorder protection).
         if counter <= self.last_inbound_counter {
             return Err(WsError::NonceReplay);
         }
-        self.last_inbound_counter = counter;
+        if counter != self.last_inbound_counter + 1 {
+            return Err(WsError::FrameMissing);
+        }
 
         // Decrypt in place.
         let mut ciphertext = frame[12..].to_vec();
-        let plaintext = self.inbound.open(&nonce, &self.aad, &mut ciphertext)?;
-
-        // First byte is the message type tag.
-        match plaintext.first().copied() {
-            Some(MSG_TEXT) => {
-                let text = String::from_utf8(plaintext[1..].to_vec())?;
-                Ok(WsPayload::Text(text))
-            }
-            Some(MSG_BINARY) => Ok(WsPayload::Binary(plaintext[1..].to_vec())),
-            Some(b) => Err(WsError::UnknownType(b)),
-            None => Err(WsError::FrameTooShort { len: 0, min: 1 }),
+        let padded = self.inbound.open(&nonce, &self.aad, &mut ciphertext)?;
+        self.last_inbound_counter = counter;
+        let plaintext = record::unpad(padded.to_vec()).map_err(|_| WsError::Padding)?;
+        for (kind, payload) in record::messages(&plaintext).map_err(|_| WsError::Malformed)? {
+            self.received.push_back(match kind {
+                MSG_TEXT => WsPayload::Text(String::from_utf8(payload.to_vec())?),
+                MSG_BINARY => WsPayload::Binary(payload.to_vec()),
+                other => return Err(WsError::UnknownType(other)),
+            });
         }
+        Ok(())
+    }
+
+    async fn queue(&self, out: Outgoing) -> Result<(), WsError> {
+        let closed = |_| WsError::Transport("the connection is closed".to_owned());
+        self.outgoing.send(out).await.map_err(closed)
+    }
+
+    async fn queue_message(&self, kind: u8, payload: &[u8]) -> Result<(), WsError> {
+        let mut message = Vec::new();
+        record::push_message(&mut message, kind, payload)
+            .map_err(|e| WsError::Transport(e.to_string()))?;
+        self.queue(Outgoing::Message(message)).await
     }
 
     // ── Public API ─────────────────────────────────────────────────────────
@@ -544,28 +533,20 @@ impl AttestWsSession {
     ///
     /// # Errors
     ///
-    /// Returns [`WsError`] if AEAD encryption fails or the underlying WebSocket
-    /// transport returns an error.
+    /// Returns [`WsError`] if the connection is closed, or the message is too large.
+    /// Success means that the message is queued, not that it was delivered.
     pub async fn send_text(&mut self, text: &str) -> Result<(), WsError> {
-        let frame = self.encode_frame(MSG_TEXT, text.as_bytes())?;
-        self.ws
-            .send(Message::Binary(frame.into()))
-            .await
-            .map_err(|e| WsError::Transport(e.to_string()))
+        self.queue_message(MSG_TEXT, text.as_bytes()).await
     }
 
     /// Send an encrypted binary message to the peer.
     ///
     /// # Errors
     ///
-    /// Returns [`WsError`] if AEAD encryption fails or the underlying WebSocket
-    /// transport returns an error.
+    /// Returns [`WsError`] if the connection is closed, or the message is too large.
+    /// Success means that the message is queued, not that it was delivered.
     pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
-        let frame = self.encode_frame(MSG_BINARY, data)?;
-        self.ws
-            .send(Message::Binary(frame.into()))
-            .await
-            .map_err(|e| WsError::Transport(e.to_string()))
+        self.queue_message(MSG_BINARY, data).await
     }
 
     /// Send a WebSocket Ping frame.  The peer should reply with a Pong.
@@ -576,22 +557,16 @@ impl AttestWsSession {
     ///
     /// Returns [`WsError`] if the underlying WebSocket transport returns an error.
     pub async fn send_ping(&mut self, payload: Vec<u8>) -> Result<(), WsError> {
-        self.ws
-            .send(Message::Ping(payload.into()))
-            .await
-            .map_err(|e| WsError::Transport(e.to_string()))
+        self.queue(Outgoing::Ping(payload)).await
     }
 
-    /// Close the WebSocket gracefully.
+    /// Close the WebSocket gracefully, after everything queued has been sent.
     ///
     /// # Errors
     ///
     /// Returns [`WsError`] if the underlying WebSocket transport returns an error.
     pub async fn close(&mut self) -> Result<(), WsError> {
-        self.ws
-            .send(Message::Close(None))
-            .await
-            .map_err(|e| WsError::Transport(e.to_string()))
+        self.queue(Outgoing::Close).await
     }
 
     /// Receive the next message from the peer.
@@ -606,14 +581,20 @@ impl AttestWsSession {
     /// [`WsPayload::Close`].
     pub async fn recv(&mut self) -> Option<Result<WsPayload, WsError>> {
         loop {
-            match self.ws.recv().await? {
+            if let Some(message) = self.received.pop_front() {
+                return Some(Ok(message));
+            }
+            match self.ws.next().await? {
                 Ok(Message::Binary(data)) => {
-                    return Some(self.decode_frame(&data));
+                    if let Err(e) = self.decode_frame(&data) {
+                        return Some(Err(e));
+                    }
                 }
+                // Frames are always binary. Decryption refuses anything else.
                 Ok(Message::Text(text)) => {
-                    // Plain-text frames should not appear after the upgrade;
-                    // treat as an unencrypted binary message for robustness.
-                    return Some(self.decode_frame(text.as_bytes()));
+                    if let Err(e) = self.decode_frame(text.as_bytes()) {
+                        return Some(Err(e));
+                    }
                 }
                 Ok(Message::Ping(_) | Message::Pong(_)) => {
                     // axum's WebSocket layer auto-replies to Pings.
@@ -643,6 +624,77 @@ impl AttestWsSession {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/// What [`AttestWsSession`] hands to [`send_paced`].
+enum Outgoing {
+    /// A message as [`record::push_message`] writes it.
+    Message(Vec<u8>),
+    Ping(Vec<u8>),
+    Close,
+}
+
+/// Seal and send what comes out of `queue`, until it closes or the connection
+/// fails. See "Timing" in [`AttestWsSession`].
+async fn send_paced(
+    mut sink: SplitSink<WebSocket, Message>,
+    key: BoundAeadKey,
+    aad: Vec<u8>,
+    mut queue: mpsc::Receiver<Outgoing>,
+) {
+    let seal = |messages: Vec<u8>| -> Result<Message, axum::Error> {
+        let mut data = record::pad(&messages);
+        let nonce = key.seal(&aad, &mut data).map_err(axum::Error::new)?;
+        Ok(Message::Binary([&nonce.0[..], &data].concat().into()))
+    };
+    let sent: Result<(), axum::Error> = async {
+        let mut open = true;
+        while open {
+            // Nothing leaves an idle connection.
+            let mut waiting = match queue.recv().await {
+                Some(Outgoing::Message(message)) => message,
+                Some(Outgoing::Ping(payload)) => {
+                    sink.send(Message::Ping(payload.into())).await?;
+                    continue;
+                }
+                Some(Outgoing::Close) | None => break,
+            };
+            let mut ticks = tokio::time::interval(FRAME_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let (mut frames, mut empty_frames) = (0_u32, 0_u32);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = ticks.tick() => {
+                        frames = frames.wrapping_add(1);
+                        empty_frames = if waiting.is_empty() { empty_frames + 1 } else { 0 };
+                        sink.send(seal(std::mem::take(&mut waiting))?).await?;
+                        let quiet = !open || empty_frames >= FRAMES_PER_BURST;
+                        if quiet && frames.is_multiple_of(FRAMES_PER_BURST) {
+                            break;
+                        }
+                    }
+                    out = queue.recv(), if open => match out {
+                        Some(Outgoing::Message(message)) => {
+                            waiting.extend_from_slice(&message);
+                            if waiting.len() >= BULK_BYTES {
+                                sink.send(seal(std::mem::take(&mut waiting))?).await?;
+                            }
+                        }
+                        Some(Outgoing::Ping(payload)) => {
+                            sink.send(Message::Ping(payload.into())).await?;
+                        }
+                        Some(Outgoing::Close) | None => open = false,
+                    }
+                }
+            }
+        }
+        sink.send(Message::Close(None)).await
+    }
+    .await;
+    if let Err(e) = sent {
+        debug!("WebSocket closed: {e}");
+    }
+}
 
 /// Map a [`CipherSuite`] to the corresponding [`AeadAlgorithm`].
 ///

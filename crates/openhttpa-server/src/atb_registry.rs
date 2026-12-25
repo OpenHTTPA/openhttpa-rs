@@ -91,7 +91,12 @@ impl AtbRegistry {
             return Err("AtB registry full");
         }
         tracing::info!(%id, "AtB registered in registry");
-        self.sessions.insert(id, session);
+        if self.sessions.insert(id, session).is_some() {
+            // VV-05: replacing an existing entry does not add a live session;
+            // release the slot claimed above so `live_count` cannot drift up
+            // (and eventually report "full") through repeated re-inserts.
+            self.live_count.fetch_sub(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -227,6 +232,19 @@ mod tests {
         let id = sess.state().id;
         reg.insert(sess).unwrap();
         assert!(reg.get(&id).is_some());
+    }
+
+    /// VV-05 regression: re-inserting an id must not consume a slot.
+    #[test]
+    fn reinsert_same_id_does_not_leak_capacity() {
+        let reg = AtbRegistry::with_capacity(2);
+        let sess = make_session(Duration::from_secs(3600));
+        for _ in 0..10 {
+            reg.insert(sess.clone()).unwrap();
+        }
+        assert_eq!(reg.live_count.load(Ordering::SeqCst), 1);
+        reg.insert(make_session(Duration::from_secs(3600))).unwrap();
+        assert!(reg.insert(make_session(Duration::from_secs(3600))).is_err());
     }
 
     #[test]

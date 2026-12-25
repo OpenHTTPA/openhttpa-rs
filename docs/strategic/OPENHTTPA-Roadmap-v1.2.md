@@ -60,7 +60,7 @@ As `OpenHTTPA` matures into a production-ready protocol for high-assurance commu
 | **M4**    | Multi-Vendor Sync                            | `openhttpa-tee`                      | Backlog     |
 | **M5**    | Post-Quantum Attest                          | `openhttpa-crypto`                   | Backlog     |
 | **M6**    | HTTPA/3 & 0-RTT Hard                         | `openhttpa-transport`                | Research    |
-| **M7**    | Encrypted Client Hello (Metadata Protection) | `openhttpa-core`, `openhttpa-crypto` | Done        |
+| **M7**    | Encrypted Client Hello (Metadata Protection) | `openhttpa-core`, `openhttpa-crypto` | Partial     |
 
 ---
 

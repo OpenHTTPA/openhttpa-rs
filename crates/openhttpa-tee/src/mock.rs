@@ -15,7 +15,7 @@ use bytes::Bytes;
 use hkdf::Hkdf;
 use sha2::{Digest, Sha384};
 
-use openhttpa_proto::{AttestQuote, QuoteType};
+use openhttpa_proto::{AttestQuote, QuoteFormat, QuoteType, SevSnpQuoteBundleV1};
 
 use crate::evidence::AttestationEvidence;
 use crate::provider::{QuoteRequest, TeeAdapter, TeeProvider, TeeProviderError};
@@ -255,8 +255,7 @@ impl TeeAdapter for MockTeeProvider {
             })),
             QuoteType::NvidiaGpu => Ok(AttestationEvidence::NvidiaGpu(
                 crate::evidence::NvidiaGpuEvidence {
-                    rim_report: Bytes::from(hash.to_vec()),
-                    gpu_cert_uri: Some("https://mock.attestation/nvidia/gpu/cert".to_owned()),
+                    evidence: Bytes::from(hash.to_vec()),
                 },
             )),
             _ => Ok(AttestationEvidence::Mock(Bytes::from(hash.to_vec()))),
@@ -322,7 +321,15 @@ impl TeeProvider for MockTeeProvider {
 pub fn verify_mock_quote(quote: &AttestQuote, report_data: &[u8; 64]) -> Result<(), String> {
     // Note: Mock quotes in this version are raw SHA-384 hashes of report_data
     let expected = Sha384::digest(report_data);
-    if quote.raw.as_ref() != expected.as_slice() {
+    // An SEV-SNP quote is a bundle with the certificates.
+    let raw = if quote.format == QuoteFormat::SevSnpBundleV1 {
+        serde_json::from_slice::<SevSnpQuoteBundleV1>(&quote.raw)
+            .map_err(|e| format!("mock SEV-SNP bundle: {e}"))?
+            .report
+    } else {
+        quote.raw.to_vec()
+    };
+    if raw != expected.as_slice() {
         tracing::warn!(
             expected_len = expected.len(),
             got_len = quote.raw.len(),
@@ -347,6 +354,24 @@ mod tests {
         };
         let quote = provider.generate_quote(&req).unwrap();
         verify_mock_quote(&quote, &req.report_data).expect("Verification failed");
+    }
+
+    #[test]
+    fn every_mock_identity_verifies_only_its_own_report_data() {
+        for t in [
+            QuoteType::Tdx,
+            QuoteType::SevSnp,
+            QuoteType::Tpm,
+            QuoteType::NvidiaGpu,
+        ] {
+            let quote = MockTeeProvider::with_override(t.clone())
+                .generate_quote(&QuoteRequest {
+                    report_data: [7; 64],
+                })
+                .unwrap();
+            assert!(verify_mock_quote(&quote, &[7; 64]).is_ok(), "{t:?}");
+            assert!(verify_mock_quote(&quote, &[8; 64]).is_err(), "{t:?}");
+        }
     }
 
     #[test]

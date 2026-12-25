@@ -24,10 +24,11 @@
 //!     registry:     AtbRegistry::new(),
 //!     tee_provider: Arc::new(MockTeeProvider::default()),
 //!     verifier:     None,
+//!     # #[cfg(feature = "mesh")]
+//!     # policy_engine: None,
 //!     atb_ttl:      Duration::from_secs(3600),
 //!     challenge_key: [0u8; 32].into(),
 //!     identity_key: None,
-//!     hpke_key: None,
 //! });
 //!
 //! let app: Router = Router::new()
@@ -176,8 +177,6 @@ pub struct AtHsHandlerState {
     pub challenge_key: ChallengeKey,
     /// Optional ML-DSA identity key for PQC signatures.
     pub identity_key: Option<Arc<openhttpa_crypto::pqc::MlDsaKeyPair>>,
-    /// Optional ML-KEM key pair for decapsulating Encrypted Client Hello.
-    pub hpke_key: Option<Arc<openhttpa_crypto::pqc::MlKemPair>>,
 }
 
 impl AtHsHandlerState {
@@ -244,72 +243,18 @@ pub async fn aths_handler(
         }
     };
 
-    // 1.5 Process Encrypted Client Hello if present
-    let mut is_cover_traffic = false;
-    if let Some(ref eh_payload) = req_headers.encrypted_hello {
-        if let Some(hpke_key) = state.hpke_key.as_ref() {
-            // ML-KEM-768 ciphertext is 1088 bytes. Tag is 16 bytes.
-            if eh_payload.len() < 1088 + 16 {
-                return (StatusCode::BAD_REQUEST, "Encrypted hello payload too short")
-                    .into_response();
-            }
-            let (mlkem_ct, rest) = eh_payload.split_at(1088);
-            let payload_ct = &rest[..rest.len() - 16];
-            let tag = &rest[rest.len() - 16..];
-
-            match openhttpa_crypto::hpke::HpkeServer::open(hpke_key, mlkem_ct, payload_ct, tag) {
-                Ok(decrypted) => {
-                    if let Ok(payload) =
-                        serde_json::from_slice::<openhttpa_proto::EncryptedHelloPayload>(&decrypted)
-                    {
-                        is_cover_traffic = payload.is_cover_traffic;
-                        // In a full implementation, `payload.inner_headers` would be merged into `req_headers`.
-                    }
-                }
-                Err(_) => {
-                    return (StatusCode::BAD_REQUEST, "Failed to decrypt Encrypted Hello")
-                        .into_response();
-                }
-            }
-        } else {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Encrypted Hello not supported by this server",
-            )
-                .into_response();
-        }
-    }
-
-    if is_cover_traffic {
-        // Constant-time cover traffic response
-        let dummy_resp = AtHsResponseHeaders {
-            cipher_suite: CipherSuite::X25519MlKem768Aes256GcmSha384,
-            random: vec![0u8; 32],
-            key_share_json: vec![0u8; 256], // Dummy size
-            base_id: openhttpa_proto::AtbId::new(),
-            version: ProtocolVersion::V2,
-            expires_secs: 0,
-            quotes: vec![],
-            secrets: vec![],
-            cargo: None,
-            ticket_resumption: None,
-            server_signatures: vec![],
-            #[cfg(feature = "zk")]
-            zk_proof: None,
-            #[cfg(not(feature = "zk"))]
-            zk_proof: None,
-        };
-        let header_map = dummy_resp.encode();
-        let mut response = (StatusCode::OK, Body::empty()).into_response();
-        response.headers_mut().extend(header_map);
-        return response;
-    }
-
     // 2. Deserialise the client key share from JSON.
     let client_share: ClientKeyShare = match serde_json::from_slice(&req_headers.key_shares_json) {
         Ok(ks) => ks,
         Err(e) => {
             return (StatusCode::BAD_REQUEST, format!("bad key-share JSON: {e}")).into_response();
+        }
+    };
+
+    let client_offer = match openhttpa_headers::transcript::offer_hash_of_request(req.headers()) {
+        Ok(h) => h,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("bad AtHS headers: {e}")).into_response();
         }
     };
 
@@ -349,6 +294,7 @@ pub async fn aths_handler(
             &openhttpa_core::handshake::AtHsRequest {
                 client_suites: &req_headers.cipher_suites,
                 client_versions: &req_headers.versions,
+                client_offer: &client_offer,
                 client_random: &client_random,
                 client_challenge: &client_challenge,
                 client_share: &client_share,
@@ -372,29 +318,27 @@ pub async fn aths_handler(
     #[cfg(feature = "mesh")]
     if let Some(engine) = &state.policy_engine {
         // Construct the policy evaluation context
-        let mut claims_json = serde_json::Value::Null;
-        if let Some(res) = &result.client_attestation_result {
-            if let Ok(c) = serde_json::to_value(&res.claims) {
-                claims_json = c;
-            }
-        }
-
-        let mut prov_json = serde_json::Value::Null;
-        if let Some(prov) = req_headers.provenance.as_ref() {
-            if let Ok(p) = serde_json::to_value(prov) {
-                prov_json = p;
-            }
-        }
+        let claims_json = result
+            .client_attestation_result
+            .as_ref()
+            .and_then(|res| serde_json::to_value(&res.claims).ok())
+            .unwrap_or_default();
+        let prov_json = req_headers
+            .provenance
+            .as_ref()
+            .and_then(|prov| serde_json::to_value(prov).ok())
+            .unwrap_or_default();
 
         let tcb_status = result
             .client_attestation_result
             .as_ref()
             .map_or("Unknown", |r| r.tcb_status.as_str());
-        let pqc_bound = suite.is_pqc();
+        let pqc_bound = suite.is_post_quantum();
 
         let input = serde_json::json!({
             "claims": claims_json,
-            "provenance": prov_json,
+            // The client wrote this and nothing verifies it.
+            "unverified_provenance": prov_json,
             "tcb_status": tcb_status,
             "pqc_bound": pqc_bound,
             "cipher_suite": suite.to_string(),
@@ -662,62 +606,79 @@ mod tests {
         );
     }
 
-    // ── Encrypted Hello handling ─────────────────────────────────────────
+    /// Run a complete, valid `AtHS` request from a client that sends no quotes
+    /// against a server gated by `engine`.
+    #[cfg(feature = "mesh")]
+    async fn handshake_under_policy(engine: Arc<dyn PolicyEngine>) -> axum::http::StatusCode {
+        use hmac::{Hmac, KeyInit, Mac};
 
-    #[tokio::test]
-    async fn test_encrypted_hello_cover_traffic() {
-        use openhttpa_crypto::pqc::MlKemPair;
-
-        let hpke_key = Arc::new(MlKemPair::generate().unwrap());
+        let key = [7u8; 32];
         let state = Arc::new(AtHsHandlerState {
-            executor: Arc::new(openhttpa_core::handshake::AtHsExecutor::new(vec![], vec![])),
-            registry: crate::atb_registry::AtbRegistry::new(),
+            executor: Arc::new(AtHsExecutor::new(vec![], vec![])),
+            registry: AtbRegistry::new(),
             tee_provider: Arc::new(openhttpa_tee::mock::MockTeeProvider::default()),
             verifier: None,
-            atb_ttl: std::time::Duration::from_secs(3600),
-            challenge_key: [0u8; 32].into(),
+            policy_engine: Some(engine),
+            atb_ttl: Duration::from_secs(3600),
+            challenge_key: key.into(),
             identity_key: None,
-            hpke_key: Some(hpke_key.clone()),
         });
 
-        // Construct encrypted hello payload for cover traffic
-        let payload = openhttpa_proto::EncryptedHelloPayload {
-            inner_headers: vec![],
-            is_cover_traffic: true,
-        };
-        let payload_bytes = serde_json::to_vec(&payload).unwrap();
-        let hpke_ct =
-            openhttpa_crypto::hpke::HpkeClient::seal(hpke_key.public_encap_key(), &payload_bytes)
-                .unwrap();
-        let mut eh = hpke_ct.mlkem_ct;
-        eh.extend_from_slice(&hpke_ct.payload_ct);
-        eh.extend_from_slice(&hpke_ct.tag);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut challenge = now.to_be_bytes().to_vec();
+        challenge.extend_from_slice(&[1u8; 8]);
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&key).unwrap();
+        mac.update(&challenge);
+        challenge.extend_from_slice(&mac.finalize().into_bytes());
 
-        // Dummy standard request headers (will be ignored because of cover traffic)
-        let req_hdrs = openhttpa_headers::attest_headers::AtHsRequestHeaders {
-            cipher_suites: vec![openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384],
-            random: vec![0u8; 32],
-            versions: vec![openhttpa_proto::ProtocolVersion::V2],
-            key_shares_json: b"{}".to_vec(),
-            date: "2026-04-27T00:00:00Z".to_owned(),
+        let share = openhttpa_core::handshake::HybridKemPair::generate()
+            .unwrap()
+            .public_key_share();
+        let client_share = ClientKeyShare {
+            ecdhe_public: share.ecdhe_public,
+            mlkem_public: share.mlkem_public,
+            signature_alg: Some(openhttpa_core::handshake::SIG_ALG_ML_DSA_65),
+        };
+        let headers = AtHsRequestHeaders {
+            cipher_suites: CipherSuite::preferred_list().to_vec(),
+            random: vec![2u8; 32],
+            versions: vec![ProtocolVersion::V2],
+            key_shares_json: serde_json::to_vec(&client_share).unwrap(),
+            date: "2026-12-22T00:00:00Z".to_owned(),
             base_creation: openhttpa_proto::AtbCreation::New,
             direct_attestation: true,
-            allow_untrusted_requests: true,
+            allow_untrusted_requests: false,
             client_quotes: vec![],
-            challenge: Some(vec![0u8; 48]),
+            challenge: Some(challenge),
             signatures: vec![],
             ticket: None,
             provenance: None,
-            encrypted_hello: Some(eh),
         };
 
         let mut req = axum::extract::Request::builder()
             .uri("/attest")
-            .body(axum::body::Body::empty())
+            .body(Body::empty())
             .unwrap();
-        *req.headers_mut() = req_hdrs.encode();
+        *req.headers_mut() = headers.encode();
+        aths_handler(State(state), req).await.status()
+    }
 
-        let response = aths_handler(axum::extract::State(state), req).await;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    #[cfg(feature = "mesh")]
+    #[tokio::test]
+    async fn policy_engine_gates_the_handshake() {
+        use openhttpa_mesh::policy::RegoPolicyEngine;
+
+        assert_eq!(
+            handshake_under_policy(Arc::new(RegoPolicyEngine::permissive())).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            handshake_under_policy(Arc::new(RegoPolicyEngine::default())).await,
+            StatusCode::FORBIDDEN,
+            "the strict default policy must refuse a client without evidence"
+        );
     }
 }

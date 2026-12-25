@@ -1,5 +1,5 @@
 # Stage 1: Build the Rust module and Nginx headers
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.99-bookworm AS builder
 
 RUN apt-get update && apt-get install -y \
     libclang-dev \
@@ -35,7 +35,8 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-ENV NGINX_VERSION 1.27.0
+# Must be the version that nginx-sys (vendored) generates its bindings from.
+ENV NGINX_VERSION 1.28.3
 
 RUN wget http://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz && \
     tar -zxf nginx-${NGINX_VERSION}.tar.gz

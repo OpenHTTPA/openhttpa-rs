@@ -29,7 +29,7 @@ test('Capture OpenHTTPA Wasm Debug Logs', async ({ page }) => {
   console.log('Submitting Alice share...');
   await page.selectOption('#party', 'alice');
   await page.fill('#value', '10');
-  await page.click('button:has-text("Submit (attested)")');
+  await page.click('#btn-submit');
 
   // Wait for submission result
   await expect(page.locator('#sub-ok')).toContainText('submitted 10', { timeout: 10000 });

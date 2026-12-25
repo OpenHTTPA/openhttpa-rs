@@ -4,10 +4,13 @@
 // Package openhttpa provides Go bindings for the OpenHTTPA Rust library via cgo.
 // # Building
 // Build the Rust cdylib first:
+//
 //	cd ../../ && cargo build --release -p openhttpa-c
 //	cp target/release/libopenhttpa_c.{so,dylib,dll} bindings/go/lib/
+//
 // Then use the package normally.
 // # Example
+//
 //	id, err := openhttpa.AttestHandshake("http://127.0.0.1:8080")
 //	if err != nil {
 //	    log.Fatal(err)
@@ -24,7 +27,10 @@ package openhttpa
 */
 import "C"
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -105,29 +111,53 @@ func ServerHandshake(requestJSON string) (string, error) {
 	return C.GoString(result), nil
 }
 
-// ServerDecrypt decrypts an incoming OpenHTTPA Trusted Request (TrR).
-func ServerDecrypt(atbID string, nonce uint64, ciphertextHex string) (string, error) {
-	cID := C.CString(atbID)
-	defer C.free(unsafe.Pointer(cID))
-	cCipher := C.CString(ciphertextHex)
-	defer C.free(unsafe.Pointer(cCipher))
+// ServerDecrypt checks and decrypts an incoming trusted request. r must be the
+// request as it was received: the Attest-Ticket header proves that the client
+// sent this body to this method, path, query and host, once.
+//
+// It returns the hex plaintext and the request number to pass to ServerEncrypt.
+func ServerDecrypt(r *http.Request, ciphertextHex string) (string, uint64, error) {
+	headers := make(map[string]string, len(r.Header))
+	for name, values := range r.Header {
+		// The ticket covers one value per name, so refuse to pick one.
+		if len(values) != 1 && strings.HasPrefix(strings.ToLower(name), "attest-") {
+			return "", 0, errors.New("openhttpa: repeated header " + name)
+		}
+		headers[name] = values[0]
+	}
+	headersJSON, err := json.Marshal(headers)
+	if err != nil {
+		return "", 0, err
+	}
 
-	result := C.openhttpa_server_decrypt(getCtx(), cID, C.uint64_t(nonce), cCipher)
+	args := []string{
+		r.Header.Get("Attest-Base-ID"), r.Method, r.URL.RequestURI(), r.Host,
+		string(headersJSON), ciphertextHex,
+	}
+	c := make([]*C.char, len(args))
+	for i, a := range args {
+		c[i] = C.CString(a)
+		defer C.free(unsafe.Pointer(c[i]))
+	}
+
+	var request C.uint64_t
+	result := C.openhttpa_server_decrypt(getCtx(), c[0], c[1], c[2], c[3], c[4], c[5], &request)
 	if result == nil {
-		return "", errors.New("openhttpa: decryption failed")
+		return "", 0, errors.New("openhttpa: trusted request refused")
 	}
 	defer C.openhttpa_free_string(result)
-	return C.GoString(result), nil
+	return C.GoString(result), uint64(request), nil
 }
 
-// ServerEncrypt encrypts an outgoing OpenHTTPA Trusted Response (TrS).
-func ServerEncrypt(atbID string, plaintextHex string) (string, error) {
+// ServerEncrypt encrypts the response to the trusted request with the given
+// number, as returned by ServerDecrypt.
+func ServerEncrypt(atbID string, request uint64, plaintextHex string) (string, error) {
 	cID := C.CString(atbID)
 	defer C.free(unsafe.Pointer(cID))
 	cPlain := C.CString(plaintextHex)
 	defer C.free(unsafe.Pointer(cPlain))
 
-	result := C.openhttpa_server_encrypt(getCtx(), cID, cPlain)
+	result := C.openhttpa_server_encrypt(getCtx(), cID, C.uint64_t(request), cPlain)
 	if result == nil {
 		return "", errors.New("openhttpa: encryption failed")
 	}

@@ -49,9 +49,19 @@ The AtHS establishes a session between a client and a TEE-based server.
 - `Attest-Base-ID`: 16-byte session identifier (UUID).
 - `Attest-Quotes`: One or more TEE attestation quotes.
 - `Attest-Server-Signatures`: Post-quantum and hardware-backed digital signatures (ML-DSA, TEE-ECDSA).
-- `Attest-ZK-Proof`: (Optional) Succinct Zero-Knowledge proof (RISC Zero Receipt) verifying the hardware attestation and transcript binding.
+- `Attest-ZK-Proof`: (Optional, experimental) RISC Zero receipt for the transcript binding. It does not verify the hardware attestation yet; verifiers MUST NOT accept it as attestation evidence.
 - `Attest-Expires`: Session TTL in seconds.
 - `Attest-Ticket-Resumption`: Opaque encrypted ticket for session resumption (Phase 5).
+
+#### Visibility
+
+Handshake headers are readable by whoever terminates the outer TLS connection. They carry no secrets
+or application data. `Attest-Encrypted-Hello` was removed and has no meaning
+([ADR-007](docs/adr/ADR-007-encrypted-hello.md)).
+
+#### Transcript
+
+Both ends hash the nonces, the key shares, the chosen suite and version, and everything the client offered. If someone removes a suite from the offer, the handshake fails ([ADR-009](docs/adr/ADR-009-offer-binding-and-padding.md)). All implementations use `openhttpa_headers::transcript`.
 
 ### Phase 3: Attest Secret Provisioning (`AtSP`)
 
@@ -67,26 +77,64 @@ The request body is encrypted using AES-256-GCM (or negotiated AEAD) using the d
 
   The `len:QUERY` field is mandatory; if no query string is present, a 0-length prefix is used. Sorting of `Attest-*` headers (excluding `Attest-Ticket` and `Attest-Binder`) ensures a deterministic transcript across heterogeneous proxies (Nginx/Caddy).
 
-- **Response**: Encrypted responses are returned as a JSON object: `{"ciphertext": "hex_encoded_data"}` or as raw binary in supported transports.
+- **Ticket**: Every trusted request carries `Attest-Ticket`, including streamed requests and WebSocket upgrades. Its counter is the **request number**, which a server accepts once per session. A server MUST check the ticket MAC before it acts on the request. The session id alone proves nothing.
+
+- **Request**: `{"ciphertext": "<hex>"}`, sealed with the request number as AEAD counter and `"openhttpa:" ‖ base_id` as AAD.
+
+- **Response**: `{"nonce": <server counter>, "ciphertext": "<hex>"}`. Its AAD is `"openhttpa:" ‖ base_id ‖ BE_u64(request number)`, so a response only opens as the answer to its own request ([ADR-008](docs/adr/ADR-008-bound-responses-and-streams.md)).
+
+#### Streams
+
+A body of type `application/x-openhttpa-stream`, in either direction, is a sequence of frames:
+
+```
+last (1 bit) ‖ length (31 bits) ‖ BE_u64(counter) ‖ ciphertext (length bytes)
+```
+
+The AAD of a frame is the response AAD ‖ `chain` ‖ `last` (one byte, 0 or 1). `chain` is 48 zero bytes for the first frame, then `SHA-384(chain ‖ ciphertext)`. A stream ends with a frame that has `last` set. A receiver MUST report an error if the stream stops before that frame or continues after it.
+
+The plaintext of each frame is padded with `0x80` and zeros to the next multiple of 2048 bytes. A receiver MUST refuse a frame that is not padded this way.
+
+A stream carries bytes, and frames can cut them anywhere. A sender SHOULD send one frame every 50 ms, with padding only if there is no data, until the stream has lasted a whole number of seconds, and SHOULD send data at once only when 64 KiB are waiting. Frames then don't show the length, number or timing of a model's tokens ([ADR-009](docs/adr/ADR-009-offer-binding-and-padding.md)). `OpenHttpaSession::seal_stream` writes one JSON value per line.
+
+#### WebSockets
+
+The upgrade is a trusted request with `Attest-Base-ID` and `Attest-Ticket`. Browsers can't set headers on a WebSocket, so they offer the subprotocols `openhttpa` and `openhttpa.ticket.<base_id>.<ticket in base64url without padding>`, and the server selects `openhttpa`.
+
+Each connection has its own keys, from `HKDF-SHA384(salt = BE_u64(request number), ikm = master_secret)`. Frame counters start at 1 and are consecutive in each direction. A receiver closes the connection when one is missing or repeated. The WebSocket close itself is not authenticated.
+
+The plaintext of a frame is a list of messages, each `kind (0 = text, 1 = binary) ‖ BE_u32(length) ‖ payload`. The list can be empty. It is padded like a stream frame. From its first message the server sends one frame every 50 ms, until a second has passed without messages.
 
 ### Phase 5: Session Resumption
 
-Clients can skip the hybrid KEM handshake using a PSK from a previous session ticket.
+Clients can skip the hybrid KEM handshake using a resumption ticket issued inside a previous
+session ([ADR-006](docs/adr/ADR-006-rtt0-fresh-keys-and-flight-id.md)).
 
-- **Header**: `Attest-Ticket: <opaque_ticket_data>`
+- **Header**: `Attest-Ticket-Resumption: <hex(opaque_ticket)>` — sealed by the server; opaque to
+  the client.
+- **Header**: `Attest-Ticket: base64(BE_u64(counter) ‖ 0x01 ‖ salt[16] ‖ HMAC)` — the 0-RTT mode
+  byte `0x01` and a fresh 16-byte `salt` are **mandatory**; a flight without a salt is rejected with
+  `401`.
+- **Keys**: `SessionKeys::derive_0rtt(resumption_master_secret, salt)`; both peers restart the AEAD
+  counters at 1 and start an empty replay window.
+- **Session id**: the flight is addressed (`Attest-Base-ID`) as
+  `AtbId::from_bytes(SHA-384("openhttpa 0rtt atb" ‖ parent_uuid ‖ salt)[..16])`, so it never
+  replaces the parent session.
+- **Methods**: only safe methods; others receive `425 Too Early`. Each ticket is single-use.
 
 ### Phase 6: Oblivious `OpenHTTPA` (O-HTTPA)
 
 Privacy-preserving transport using HPKE encapsulation.
 
 - **Transports**: `message/oblivious-http`
-- **Encapsulation**: HPKE(X25519, HKDF-SHA256, AES-GCM-256)
+- **Encapsulation**: ML-KEM-768 (FIPS 203), HKDF-SHA256, AES-256-GCM
 
 ### Phase 7: ZK-HTTPA (Succinct Proofs)
 
 Optional, high-privacy extension using Zero-Knowledge proofs to wrap TEE attestation.
 
-- **Mechanism**: The server generates a ZK-SNARK (using RISC Zero) that proves the validity of the TEE quote and its binding to the handshake transcript.
+- **Mechanism**: The server generates a RISC Zero proof of the binding between `report_data` and the handshake transcript.
+- **Status**: Experimental. The guest does not verify the TEE quote yet, so a proof is not evidence of a TEE and `ZkVerifier` rejects it.
 - **Benefit**: Eliminates the need to share raw hardware metadata with the client.
 - **Header**: `Attest-ZK-Proof` (Receipt bytes).
 - **Status**: Disabled by default. Requires explicit opt-in.
@@ -97,8 +145,12 @@ Optional, high-privacy extension using Zero-Knowledge proofs to wrap TEE attesta
 
 `OpenHTTPA` mandates hybrid post-quantum resilience:
 
-- **Classical**: X25519 or P-384
-- **Post-Quantum**: ML-KEM-768 or ML-KEM-1024 (FIPS 203)
+- **Classical**: X25519 (default) or P-384
+- **Post-Quantum**: ML-KEM-768 (default) or ML-KEM-1024 (FIPS 203)
+  The two suites are `X25519_ML_KEM768_AES256GCM_SHA384` and `P384_ML_KEM1024_AES256GCM_SHA384`.
+  A client sends one key share, so it offers only the suite that share belongs to
+  (`OpenHttpaClientBuilder::cipher_suite`); servers accept both by default. Server identity
+  signatures are ML-DSA-65 under either suite.
 - **Signatures**: ML-DSA-65 or higher (FIPS 204) for post-quantum identity. (See [ADR-002](docs/adr/ADR-002-mldsa-fips-conflict.md) regarding FIPS migration status).
   Identity signatures are pure ML-DSA with a role-specific FIPS 204 context ([ADR-005](docs/adr/ADR-005-mldsa-context-strings.md)):
   the server's transcript signature in `Attest-Server-Signatures` is
@@ -208,14 +260,14 @@ All `OpenHTTPA` headers follow **RFC 8941** (Structured Field Values for HTTP).
 | `Attest-Cipher-Suites` | List                | Negotiated cipher suites.                                                                  |
 | `Attest-Quotes`        | List of Inner Lists | One or more TEE quotes, encoded as `(type_token bytes_sequence)`.                          |
 | `Attest-Ticket`        | Byte Sequence       | Binary trailer: `BE_u64(counter)` ‖ `HMAC_SHA384(AHL)`.                                    |
-| `Attest-Binder`        | Byte Sequence       | Binary trailer: `BE_u64(req_counter)` ‖ `HMAC_SHA384(resp_AHL)`.                           |
-| `Attest-Provenance`    | List                | JSON-encoded list of `AgentMetadata` for multi-hop tracking.                               |
+| `Attest-Binder`        | Byte Sequence       | Reserved and not sent. The response AAD binds a response to its request.                   |
+| `Attest-Provenance`    | Byte Sequence       | JSON-encoded list of `AgentMetadata`. The sender's claim, not verified.                    |
 | `Attest-EAT`           | Byte Sequence       | CBOR-encoded Entity Attestation Token (RFC 9334).                                          |
 | `Attest-Policies`      | Dictionary          | Policy flags: `namespace="mcp"`, `debug=?0`, `keyword-intent="execute"`, `sig-binding=?1`. |
 
-### Attested Provenance (P-01)
+### Provenance (P-01)
 
-Multi-hop agent communication uses the `Attest-Provenance` header to maintain a cryptographic chain of custody. Each agent appends its `AgentMetadata` to the list before delegating to the next hop.
+An agent that delegates a task can add its `AgentMetadata` to the `Attest-Provenance` header, for tracing. The entries are **not signed or verified**: in a trusted request the ticket MAC proves that the direct peer sent the list, not that it is true. Never use it for authorization. Header values are not encrypted by `OpenHTTPA`, so the list is visible wherever TLS ends.
 
 ```json
 [
@@ -243,7 +295,7 @@ Multi-hop agent communication uses the `Attest-Provenance` header to maintain a 
 1. **Zeroize Secrets**: All implementations MUST zeroize key material in memory after use.
 2. **Replay Protection**: Servers MUST implement a sliding window or monotonic counter replay guard.
 3. **Semantic Binding**: The AHL MUST bind the HTTP method, URI path, and **query string** to prevent request re-routing and parameter manipulation attacks.
-4. **AAD Binding**: AEAD AAD MUST include the `Attest-Base-ID` to prevent session-mixup attacks.
+4. **AAD Binding**: AEAD AAD MUST include the `Attest-Base-ID` to prevent session-mixup attacks, and for responses and streams also the request number.
 5. **Canonical Transcript**: Handshake transcripts MUST use length-prefixed binary fields to ensure consistent cross-platform hashing. Transcripts MUST bind the full **48-byte** preflight challenge to ensure high entropy and transcript integrity.
 6. **EAT Alignment**: Attestation verification MUST validate EAT-standard claims (RFC 9334) and platform extensions:
    - `ueid`: Unique Entity ID (Hardware-bound).
@@ -284,6 +336,12 @@ Multiple quotes are encoded in the `Attest-Quotes` header as an RFC 8941 **List 
 1. A **Token** identifying the TEE type (e.g., `intel_tdx`, `nvidia_gpu`).
 2. A **Byte Sequence** containing the raw attestation report/quote.
 
+### GPU Quotes
+
+An `nvidia_gpu` quote is a JSON object with `arch` (`HOPPER` or `BLACKWELL`) and `evidence_list`, which holds one `{evidence, certificate}` pair per GPU, both Base64. Each GPU signs the nonce `SHA-256("openhttpa/nvidia-gpu/v1" || report_data)`.
+
+A peer MUST reject a quote set that contains only `nvidia_gpu` quotes, because a GPU does not attest the software that holds the session key. A peer that needs a GPU must require the `nvidia_gpu` type explicitly; otherwise its absence goes unnoticed.
+
 ### Transcript Binding
 
 To prevent "Hardware Splitting" and "Cross-Role Reuse" attacks (T-10), the protocol MUST bind the session transcript hash to the `ReportData` or `Nonce` field of every hardware provider's report using a domain-separated prefix.
@@ -295,29 +353,15 @@ To prevent "Hardware Splitting" and "Cross-Role Reuse" attacks (T-10), the proto
 
 Verification succeeds ONLY if all provided quotes are valid, all quotes are bound to the identical transcript hash, and all prefixes match the expected role.
 
-## 7. Attested Agent Mesh (AAM) & Transitive Trust (A-01)
+## 7. Attested Agent Mesh (AAM)
 
-AAM extends `OpenHTTPA` to a graph of agents where trust is transitive across hardware-verified hops.
+AAM connects agents with one mutually attested `OpenHTTPA` session per hop.
 
-### Transitive Trust Property
+### Trust Is Per Hop
 
-AAM ensures that if Agent A trusts Agent B (via `OpenHTTPA`) and Agent B trusts Agent C (via `OpenHTTPA`), Agent A can verify the provenance of Agent C's contributions to a shared task.
+Each agent verifies the peers it talks to directly. If Agent A uses Agent B, and B uses Agent C, then A knows what software B runs, and that software decides whether C is acceptable. A gets no proof about C. If A needs one, it has to attest C itself.
 
-### Intent Binding via AHL
-
-In multi-hop delegation, the **AHL (Attest Header List)** mechanism is used to bind the "Intent" of the original user to the final execution.
-
-1. User A sends a signed request for `POST /tools/execute { "tool": "search" }`.
-2. Agent B (Coordinator) delegates this to Agent C (Specialist).
-3. Agent B MUST include User A's original `Attest-Ticket` (MAC of User A's AHL) in its delegation to Agent C.
-4. Agent C verifies that the delegated tool call matches the semantic intent bound in User A's original AHL.
-
-This prevents Agent B from using its attested session with Agent C to execute unauthorized tools on behalf of User A.
-
-### Provenance Chain Data Structure
-
-The `Attest-Provenance` header maintains an immutable log of the delegation path. Each node appends an entry:
-`ProvEntry = { NodeID, Capability, TranscriptHash, Signature(NodeSecret, TranscriptHash ‖ PrevEntryHash) }`
+The same holds for intent: C sees a request from B. An `Attest-Ticket` can only be checked by the server of its own session, so forwarding A's ticket to C proves nothing.
 
 ## 8. Configurable Policy Engine (P-02)
 

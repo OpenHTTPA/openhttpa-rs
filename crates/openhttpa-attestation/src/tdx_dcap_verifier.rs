@@ -113,6 +113,23 @@ impl TdxPolicy {
     }
 }
 
+impl TdxPolicy {
+    /// Also require that the guest serves the model with this
+    /// [`openhttpa_tee::model::model_digest`] (ADR-010).
+    ///
+    /// The guest's own software measures the model, so its word is worth as much
+    /// as that software. That is why the boot chain has to be pinned too:
+    /// `rtmr1` and `rtmr2` cover the boot loader, kernel, initrd and command
+    /// line. Someone who can boot another kernel can claim any model.
+    #[must_use]
+    pub fn with_model(mut self, rtmr1: [u8; 48], rtmr2: [u8; 48], digest: &[u8; 48]) -> Self {
+        self.expected_rtmrs[1] = Some(rtmr1);
+        self.expected_rtmrs[2] = Some(rtmr2);
+        self.expected_rtmrs[3] = Some(openhttpa_tee::model::rtmr3_with_model(digest));
+        self
+    }
+}
+
 /// PCK certificate platform flags (`"true"`, `"false"` or `"undefined"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TdxPckFlags {
@@ -593,6 +610,18 @@ mod tests {
         let mut c = collateral(COLLATERAL);
         c.tcb_info = c.tcb_info.replacen("UpToDate", "UpToDatf", 1);
         assert!(verify_tdx_bundle_with_collateral(&bundle(QUOTE), &c, &rd, NOW, &policy).is_err());
+    }
+
+    /// The sample guest measured no model. The boot registers are right here, so
+    /// only `RTMR3` can be the reason for the refusal.
+    #[test]
+    fn a_guest_that_measured_no_model_is_refused_when_one_is_expected() {
+        let (policy, rd) = policy_for(QUOTE);
+        let c = collateral(COLLATERAL);
+        let register = |at: usize| -> [u8; 48] { QUOTE[at..at + 48].try_into().unwrap() };
+        let policy = policy.with_model(register(424), register(472), &[7; 48]);
+        let e = verify_tdx_bundle_with_collateral(&bundle(QUOTE), &c, &rd, NOW, &policy);
+        assert!(e.unwrap_err().to_string().contains("RTMR3"));
     }
 
     #[test]

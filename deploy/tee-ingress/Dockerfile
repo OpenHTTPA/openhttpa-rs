@@ -3,18 +3,26 @@
 # for deployment within an Intel TDX or SGX Enclave.
 
 # --- Build Stage ---
-FROM rust:1.88-bullseye AS builder
+FROM rust:1.99-bookworm AS builder
+
+# Needed to build aws-lc (FIPS) and liboqs from source
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang libclang-dev cmake nasm golang \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV OPENHTTPA_SKIP_ZK_BUILD=1
+ENV RISC0_SKIP_BUILD_KERNELS=1
 
 WORKDIR /usr/src/openhttpa
 COPY . .
 
 # Build the ingress controller natively
-RUN cargo build --release -p openhttpa-ingress
+RUN cargo build --release --locked -p openhttpa-ingress --features tdx
 
 # --- Final Enclave Stage ---
 # For TDX, we can use a standard minimal base image since TDX supports full VMs.
 # For SGX, we would typically use a Gramine base image here.
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

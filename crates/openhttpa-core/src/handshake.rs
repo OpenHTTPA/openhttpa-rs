@@ -21,6 +21,7 @@
 
 use openhttpa_attestation::{PolicyEngine, QuoteVerifier, RevocationProvider};
 pub use openhttpa_crypto::{hkdf::SessionKeys, key_exchange::HybridKemPair};
+use openhttpa_headers::transcript::Transcript;
 use openhttpa_proto::{
     AtbId, AttestQuote, CipherSuite, OpenHttpaError, ProtocolVersion, ProvenanceChain,
 };
@@ -32,6 +33,46 @@ use thiserror::Error;
 use tracing::{debug, instrument};
 
 pub const SIG_ALG_ML_DSA_65: SigAlg = SigAlg::MlDsa65;
+
+/// Check which kinds of quote a peer sent, before verifying any of them.
+///
+/// A GPU quote proves that some genuine GPU signed the transcript. It says
+/// nothing about the software that holds the session key, so a set with only
+/// GPU quotes is always refused. If `required` is not empty, `quotes` must hold
+/// exactly one quote of each of those types and nothing else.
+///
+/// # Errors
+/// Returns a description of the first violation.
+pub fn check_quote_types(
+    quotes: &[AttestQuote],
+    required: &[openhttpa_proto::QuoteType],
+) -> Result<(), String> {
+    if !quotes.is_empty()
+        && quotes
+            .iter()
+            .all(|q| q.quote_type == openhttpa_proto::QuoteType::NvidiaGpu)
+    {
+        return Err("a GPU quote needs a CPU TEE quote next to it".to_owned());
+    }
+    if required.is_empty() {
+        return Ok(());
+    }
+    for (i, quote) in quotes.iter().enumerate() {
+        let kind = &quote.quote_type;
+        if !required.contains(kind) {
+            return Err(format!("unexpected quote type {kind:?}"));
+        }
+        if quotes[..i].iter().any(|q| q.quote_type == *kind) {
+            return Err(format!("duplicate quote type {kind:?}"));
+        }
+    }
+    required
+        .iter()
+        .find(|t| !quotes.iter().any(|q| q.quote_type == **t))
+        .map_or(Ok(()), |t| {
+            Err(format!("missing required quote type {t:?}"))
+        })
+}
 
 /// Domain separation prefix for server TEE quotes.
 pub const HS_SERVER_PREFIX: &[u8] = b"openhttpa hs server";
@@ -224,6 +265,12 @@ pub struct ServerKeyShare {
 pub struct AtHsRequest<'a> {
     pub client_suites: &'a [CipherSuite],
     pub client_versions: &'a [ProtocolVersion],
+    /// What the client offered, as it sent it:
+    /// [`openhttpa_headers::transcript::offer_hash_of_request`], or
+    /// [`openhttpa_headers::transcript::offer_hash`] over other transports.
+    /// Hash the received tokens, not `client_suites` and `client_versions`,
+    /// which leave out what this server does not know.
+    pub client_offer: &'a [u8; 48],
     pub client_random: &'a [u8; 32],
     pub client_challenge: &'a [u8; 48], // Hardened: full 48-byte challenge
     pub client_share: &'a ClientKeyShare,
@@ -249,8 +296,12 @@ pub struct AtHsExecutor {
 }
 
 impl AtHsExecutor {
-    /// Create a new executor.  If `supported_suites` is empty, all suites are
-    /// accepted.
+    /// Create a new executor.  If `supported_suites` is empty, every suite in
+    /// [`CipherSuite::preferred_list`] is accepted.
+    ///
+    /// Suites this implementation cannot execute are dropped with an error log;
+    /// if none remain, every handshake fails with
+    /// [`HandshakeError::NoCipherSuiteOverlap`].
     #[must_use]
     pub fn new(
         supported_suites: Vec<CipherSuite>,
@@ -305,7 +356,13 @@ impl AtHsExecutor {
         let suites = if supported_suites.is_empty() {
             CipherSuite::preferred_list().to_vec()
         } else {
-            supported_suites
+            let (executable, rejected): (Vec<_>, Vec<_>) = supported_suites
+                .into_iter()
+                .partition(|suite| CipherSuite::preferred_list().contains(suite));
+            for suite in rejected {
+                tracing::error!(%suite, "ignoring configured cipher suite: not implemented by this key exchange");
+            }
+            executable
         };
         let versions = if supported_versions.is_empty() {
             vec![ProtocolVersion::V2, ProtocolVersion::V1]
@@ -323,6 +380,18 @@ impl AtHsExecutor {
             #[cfg(feature = "zk")]
             zk_config: None,
         }
+    }
+
+    /// Suites this executor negotiates, in priority order.
+    #[must_use]
+    pub fn supported_suites(&self) -> &[CipherSuite] {
+        &self.supported_suites
+    }
+
+    /// Protocol versions this executor negotiates, in priority order.
+    #[must_use]
+    pub fn supported_versions(&self) -> &[ProtocolVersion] {
+        &self.supported_versions
     }
 
     /// Require the client to present exactly these quote types, each once.
@@ -352,43 +421,6 @@ impl AtHsExecutor {
         &self.required_client_quote_types
     }
 
-    /// Enforce [`Self::with_required_client_quote_types`] on a submitted bundle.
-    fn check_required_client_quote_types(
-        &self,
-        quotes: &[AttestQuote],
-    ) -> Result<(), HandshakeError> {
-        let required = &self.required_client_quote_types;
-        if required.is_empty() {
-            return Ok(());
-        }
-        if quotes.is_empty() {
-            return Err(HandshakeError::AttestationRequired);
-        }
-        let mut seen = Vec::with_capacity(quotes.len());
-        for quote in quotes {
-            if !required.contains(&quote.quote_type) {
-                return Err(HandshakeError::Attestation(format!(
-                    "unexpected client quote type {:?}",
-                    quote.quote_type
-                )));
-            }
-            if seen.contains(&quote.quote_type) {
-                return Err(HandshakeError::Attestation(format!(
-                    "duplicate client quote type {:?}",
-                    quote.quote_type
-                )));
-            }
-            seen.push(quote.quote_type.clone());
-        }
-        if let Some(missing) = required.iter().find(|t| !seen.contains(t)) {
-            return Err(HandshakeError::Attestation(format!(
-                "missing required client quote type {missing:?}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Enable ZK-proving for this executor.
     #[cfg(feature = "zk")]
     #[must_use]
     pub const fn with_zk(mut self, config: openhttpa_zk::ZkConfig) -> Self {
@@ -485,19 +517,19 @@ impl AtHsExecutor {
             );
         }
 
-        // Negotiate version.
-        let version = req
-            .client_versions
+        // Negotiate version, in the server's order of preference like the suite.
+        let version = self
+            .supported_versions
             .iter()
-            .find(|v| self.supported_versions.contains(v))
+            .find(|v| req.client_versions.contains(v))
             .copied()
             .ok_or(HandshakeError::NoVersionOverlap)?;
 
         debug!(suite = ?suite, version = ?version, "negotiated parameters");
 
         // Generate server KEM pair.
-        let server_pair =
-            HybridKemPair::generate().map_err(|e| HandshakeError::KeyExchange(e.to_string()))?;
+        let server_pair = HybridKemPair::generate_for(suite)
+            .map_err(|e| HandshakeError::KeyExchange(e.to_string()))?;
         let server_pub_share = server_pair.public_key_share();
 
         // Encapsulate against client's ML-KEM public key.
@@ -661,7 +693,6 @@ impl AtHsExecutor {
         Ok((suite, version, server_share, result))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn compute_transcript_hash(
         req: &AtHsRequest<'_>,
         suite: CipherSuite,
@@ -670,31 +701,20 @@ impl AtHsExecutor {
         server_pub_share: &openhttpa_crypto::key_exchange::KeyShare,
         ct_bytes: &[u8],
     ) -> [u8; 48] {
-        let mut hasher = Sha384::new();
-        hasher.update((req.client_random.len() as u64).to_be_bytes());
-        hasher.update(req.client_random);
-        hasher.update((req.client_challenge.len() as u64).to_be_bytes());
-        hasher.update(req.client_challenge);
-        hasher.update((req.client_share.ecdhe_public.len() as u64).to_be_bytes());
-        hasher.update(&req.client_share.ecdhe_public);
-        hasher.update((req.client_share.mlkem_public.len() as u64).to_be_bytes());
-        hasher.update(&req.client_share.mlkem_public);
-        hasher.update((server_random.len() as u64).to_be_bytes());
-        hasher.update(server_random);
-        hasher.update((server_pub_share.ecdhe_public.len() as u64).to_be_bytes());
-        hasher.update(&server_pub_share.ecdhe_public);
-        hasher.update((ct_bytes.len() as u64).to_be_bytes());
-        hasher.update(ct_bytes);
-        hasher.update((server_pub_share.mlkem_public.len() as u64).to_be_bytes());
-        hasher.update(&server_pub_share.mlkem_public);
-        hasher.update(suite.numeric_id().to_be_bytes());
-        hasher.update([version.numeric_id()]);
-
-        let transcript_hash = hasher.finalize();
-        transcript_hash
-            .as_slice()
-            .try_into()
-            .expect("SHA-384 is 48 bytes")
+        Transcript {
+            client_random: req.client_random,
+            challenge: req.client_challenge,
+            client_ecdhe: &req.client_share.ecdhe_public,
+            client_mlkem: &req.client_share.mlkem_public,
+            server_random: &server_random,
+            server_ecdhe: &server_pub_share.ecdhe_public,
+            mlkem_ciphertext: ct_bytes,
+            server_mlkem: &server_pub_share.mlkem_public,
+            suite,
+            version,
+            offer: req.client_offer,
+        }
+        .hash()
     }
 
     async fn verify_client_quotes(
@@ -705,7 +725,11 @@ impl AtHsExecutor {
         let mut composite_result: Option<openhttpa_proto::VerificationResult> = None;
         // Fail closed on an empty or incomplete bundle when a quote-type
         // policy is configured (before any verifier runs).
-        self.check_required_client_quote_types(req.client_quotes)?;
+        if req.client_quotes.is_empty() && !self.required_client_quote_types.is_empty() {
+            return Err(HandshakeError::AttestationRequired);
+        }
+        check_quote_types(req.client_quotes, &self.required_client_quote_types)
+            .map_err(|e| HandshakeError::Attestation(format!("client evidence rejected: {e}")))?;
         // Early-exit when no quotes were submitted.
         if req.client_quotes.is_empty() {
             return Ok(None);
@@ -740,7 +764,11 @@ impl AtHsExecutor {
             sha2::Digest::update(&mut hasher, client_binding);
             report_data.copy_from_slice(&hasher.finalize());
 
-            let res = v.verify(quote, &report_data).await.map_err(|e| {
+            // QUDD is not sent on the wire. Fill it from our own transcript, as
+            // the client does; the verifier checks it against the signed data.
+            let mut bound_quote = quote.clone();
+            bound_quote.qudd = bytes::Bytes::copy_from_slice(&report_data);
+            let res = v.verify(&bound_quote, &report_data).await.map_err(|e| {
                 HandshakeError::Attestation(format!("client evidence rejected: {e}"))
             })?;
 
@@ -814,6 +842,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -845,6 +874,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -884,6 +914,45 @@ mod tests {
         assert!(verify_server_transcript_signature(pk, &t2, sig).is_err());
     }
 
+    /// A suite the key exchange cannot run must never be negotiated, even when
+    /// both peers ask for it: the session would claim cryptography it lacks.
+    #[tokio::test]
+    #[allow(deprecated)] // S-04: the deprecated suite must be refused too
+    async fn unimplemented_suites_are_never_negotiated() {
+        let (client_share, client_random, client_challenge) = setup_client();
+        for suite in [
+            CipherSuite::X25519Aes256GcmSha384,
+            CipherSuite::P256Aes256GcmSha256,
+            CipherSuite::X25519ChaCha20Poly1305Sha256,
+        ] {
+            for configured in [vec![], vec![suite]] {
+                let executor = AtHsExecutor::new(configured, vec![]);
+                let result = executor
+                    .execute_server(
+                        &AtHsRequest {
+                            client_suites: &[suite],
+                            client_versions: &[ProtocolVersion::V2],
+                            client_offer: &[0; 48],
+                            client_random: &client_random,
+                            client_challenge: &client_challenge,
+                            client_share: &client_share,
+                            client_quotes: &[],
+                            atb_ttl_secs: 3600,
+                            provenance: None,
+                        },
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(HandshakeError::NoCipherSuiteOverlap)),
+                    "{suite} must not be negotiable"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     #[allow(deprecated)] // S-04: test verifies no-overlap error path; P256 suite intentional
     async fn no_suite_overlap_errors() {
@@ -894,6 +963,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -910,6 +980,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_server_chooses_the_version() {
+        let executor = AtHsExecutor::new(vec![], vec![ProtocolVersion::V2, ProtocolVersion::V1]);
+        let (client_share, client_random, client_challenge) = setup_client();
+        let result = executor
+            .execute_server(
+                &AtHsRequest {
+                    client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
+                    client_versions: &[ProtocolVersion::V1, ProtocolVersion::V2],
+                    client_offer: &[0; 48],
+                    client_random: &client_random,
+                    client_challenge: &client_challenge,
+                    client_share: &client_share,
+                    client_quotes: &[],
+                    atb_ttl_secs: 3600,
+                    provenance: None,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.1, ProtocolVersion::V2);
+    }
+
+    #[tokio::test]
     async fn no_version_overlap_errors() {
         let executor = AtHsExecutor::new(vec![], vec![ProtocolVersion::V2]);
         let (client_share, client_random, client_challenge) = setup_client();
@@ -918,6 +1014,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V1],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -942,6 +1039,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -969,6 +1067,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1024,6 +1123,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1091,6 +1191,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1107,6 +1208,62 @@ mod tests {
         assert!(
             matches!(result, Err(HandshakeError::Policy(m)) if m.contains("unauthorized hardware model"))
         );
+    }
+
+    /// Quotes lose their QUDD on the wire, and hardware verifiers insist on it.
+    /// Mock verifiers don't, which hid that no real client quote could pass.
+    #[tokio::test]
+    async fn client_quote_is_bound_to_the_transcript_before_verification() {
+        struct NeedsQudd;
+        impl QuoteVerifier for NeedsQudd {
+            fn verify<'a>(
+                &'a self,
+                quote: &'a AttestQuote,
+                report_data: &'a [u8; 64],
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                VerificationResult,
+                                openhttpa_attestation::verifier::VerificationError,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                assert_eq!(quote.qudd.as_ref(), report_data);
+                assert_ne!(report_data, &[0u8; 64]);
+                Box::pin(async { Ok(VerificationResult::default()) })
+            }
+        }
+
+        let (client_share, client_random, client_challenge) = setup_client();
+        let from_wire = AttestQuote {
+            quote_type: openhttpa_proto::QuoteType::Tdx,
+            format: openhttpa_proto::QuoteFormat::default(),
+            raw: bytes::Bytes::from_static(b"quote"),
+            qudd: bytes::Bytes::new(),
+            collateral_uris: vec![],
+        };
+        AtHsExecutor::with_config(vec![], vec![], false, true)
+            .execute_server(
+                &AtHsRequest {
+                    client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
+                    client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
+                    client_random: &client_random,
+                    client_challenge: &client_challenge,
+                    client_share: &client_share,
+                    client_quotes: &[from_wire],
+                    atb_ttl_secs: 3600,
+                    provenance: None,
+                },
+                None,
+                Some(&NeedsQudd),
+                None,
+            )
+            .await
+            .expect("wire quote must reach the verifier bound");
     }
 
     /// SA-03 regression: submitting a client TEE quote without providing a
@@ -1151,6 +1308,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1192,6 +1350,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1209,6 +1368,31 @@ mod tests {
 
     /// Mutual-attestation policy: omission, duplicates, wrong and missing
     /// types are all denied before any verifier runs.
+    #[test]
+    fn quote_set_must_match_and_never_be_gpu_only() {
+        use openhttpa_proto::QuoteType;
+        let q = |t: &QuoteType| AttestQuote {
+            quote_type: t.clone(),
+            format: openhttpa_proto::QuoteFormat::default(),
+            raw: bytes::Bytes::new(),
+            qudd: bytes::Bytes::new(),
+            collateral_uris: vec![],
+        };
+        let (cpu, gpu) = (QuoteType::Tdx, QuoteType::NvidiaGpu);
+        let both = [cpu.clone(), gpu.clone()];
+
+        assert!(check_quote_types(&[q(&cpu)], &[]).is_ok());
+        assert!(check_quote_types(&[q(&gpu), q(&cpu)], &both).is_ok());
+
+        assert!(check_quote_types(&[q(&gpu)], &[]).is_err());
+        assert!(check_quote_types(&[q(&gpu), q(&gpu)], &[]).is_err());
+        assert!(check_quote_types(&[q(&gpu)], std::slice::from_ref(&gpu)).is_err());
+        assert!(check_quote_types(&[q(&cpu)], &both).is_err());
+        assert!(check_quote_types(&[], &both).is_err());
+        assert!(check_quote_types(&[q(&cpu), q(&gpu), q(&gpu)], &both).is_err());
+        assert!(check_quote_types(&[q(&cpu), q(&gpu)], &[cpu]).is_err());
+    }
+
     #[tokio::test]
     async fn required_client_quote_types_fail_closed() {
         use openhttpa_proto::QuoteType;
@@ -1257,6 +1441,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,

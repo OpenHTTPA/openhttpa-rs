@@ -96,8 +96,11 @@ pub enum CipherSuite {
 }
 
 impl CipherSuite {
-    /// Returns a slice of all suites ordered from most preferred to least
-    /// preferred, suitable for inclusion in `Attest-Cipher-Suites`.
+    /// Returns the suites this implementation can execute, ordered from most
+    /// to least preferred, suitable for inclusion in `Attest-Cipher-Suites`.
+    ///
+    /// Every other variant is a registered wire identifier only: the handshake
+    /// has no key exchange for it, so it must never be negotiated.
     #[must_use]
     pub const fn preferred_list() -> &'static [Self] {
         &[
@@ -394,6 +397,14 @@ impl AtbId {
         Self(Uuid::new_v4())
     }
 
+    /// Build an `AtbId` from 16 bytes, e.g. a domain-separated hash output
+    /// (used to name a 0-RTT flight, ADR-006). The RFC 9562 version/variant
+    /// bits are set as for a random (v4) UUID.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(uuid::Builder::from_random_bytes(bytes).into_uuid())
+    }
+
     /// Return the inner UUID.
     #[must_use]
     pub const fn as_uuid(&self) -> Uuid {
@@ -611,34 +622,6 @@ pub struct TrustedCargo {
 
 // ─── Padding & Metadata Protection ───────────────────────────────────────────
 
-/// Configuration for constant-size or block-size padding of encrypted payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum PaddingConfig {
-    /// No padding applied.
-    None,
-    /// Pad to the next multiple of the given block size (e.g., 256 or 512).
-    BlockSize(usize),
-    /// Pad to a constant maximum size.
-    ConstantSize(usize),
-}
-
-impl Default for PaddingConfig {
-    fn default() -> Self {
-        Self::BlockSize(256)
-    }
-}
-
-/// Encapsulated metadata payload for the initial `AtHS` handshake (Encrypted Client Hello).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EncryptedHelloPayload {
-    /// The actual inner headers (JSON or SFV serialized).
-    pub inner_headers: Vec<u8>,
-    /// Flag indicating whether this is a dummy cover traffic request.
-    pub is_cover_traffic: bool,
-}
-
-/// Configuration for Oblivious HTTPA (OHTTPA) relays.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OhttpRelayConfig {
     /// The relay endpoint URI.
@@ -794,9 +777,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // S-04: the deprecated suite keeps its registered ID
     fn cipher_suite_numeric_ids_unique() {
         // Each cipher suite must have a unique numeric ID.
-        let suites = CipherSuite::preferred_list();
+        let suites = [
+            CipherSuite::X25519MlKem768Aes256GcmSha384,
+            CipherSuite::P384MlKem1024Aes256GcmSha384,
+            CipherSuite::X25519Aes256GcmSha384,
+            CipherSuite::P256Aes256GcmSha256,
+            CipherSuite::X25519ChaCha20Poly1305Sha256,
+        ];
         let ids: Vec<u16> = suites.iter().map(|s| s.numeric_id()).collect();
         let unique: std::collections::HashSet<u16> = ids.iter().copied().collect();
         assert_eq!(
@@ -807,9 +797,13 @@ mod tests {
     }
 
     #[test]
-    fn preferred_list_starts_with_pqc() {
+    fn preferred_list_is_post_quantum_only() {
         let list = CipherSuite::preferred_list();
-        assert!(list[0].is_post_quantum());
+        assert_eq!(
+            list.first(),
+            Some(&CipherSuite::X25519MlKem768Aes256GcmSha384)
+        );
+        assert!(list.iter().all(CipherSuite::is_post_quantum));
     }
 
     #[test]
@@ -1031,40 +1025,25 @@ mod tests {
 
 /// Metadata for an agent in the mesh.
 ///
-/// # Provenance signing (P-01)
+/// # Provenance is not verified
 ///
-/// When appended to a [`ProvenanceChain`], each agent MUST sign the entry
-/// with its identity key (the secret corresponding to `public_key`).  The
-/// signature covers `SHA-384(transcript_hash ‖ prev_hash_or_zeros)` using
-/// ML-DSA-44 (ML-DSA post-quantum signature scheme):
-///
-/// ```text
-/// sig = ML-DSA-Sign(identity_secret, SHA-384(transcript_hash ‖ prev_hash))
-/// ```
-///
-/// Receivers MUST verify `signature` over that input before trusting
-/// any claim in this entry.  An empty `signature` is valid only for the
-/// first hop in a chain that was not yet signed (e.g. in unit tests with
-/// `MockTeeProvider`).
+/// Entries of a [`ProvenanceChain`] are what the sender claims. No code in this
+/// workspace signs them or checks `signature`, so use them for tracing and
+/// never for authorization. What is known about a peer is its attestation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMetadata {
     pub id: Uuid,
     pub name: String,
     pub capabilities: Vec<String>,
     pub endpoint: String,
-    /// Agent's ML-DSA post-quantum public key (raw bytes).  Used to verify
-    /// `signature` in the provenance chain.
+    /// Agent's ML-DSA post-quantum public key (raw bytes).
     pub public_key: Vec<u8>,
     /// Most recent TEE attestation quote.
     pub last_quote: Option<AttestQuote>,
-    /// ML-DSA signature over `SHA-384(transcript_hash ‖ prev_hash)`,
-    /// produced by this agent's identity key.  Empty for unsigned entries
-    /// (e.g. mock/test environments).
+    /// Reserved for a signature by the agent. Currently always empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signature: Vec<u8>,
-    /// SHA-384 hash (48 bytes) of the previous provenance entry, or all-zeros
-    /// for the first hop.  Chains entries together to prevent insertion/reordering.
-    /// Serialised as a base64url byte string.
+    /// Reserved for the hash of the previous entry. Currently never set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_hash: Option<Vec<u8>>,
 }
@@ -1079,7 +1058,7 @@ impl AgentMetadata {
             name: "anonymous_agent".to_owned(),
             capabilities: self.capabilities.clone(),
             endpoint: String::new(),
-            public_key: self.public_key.clone(), // Keep public key for signature verification
+            public_key: self.public_key.clone(),
             last_quote: None, // Strip quote to prevent hardware tracking (P-01/P-03)
             signature: self.signature.clone(),
             prev_hash: self.prev_hash.clone(),
@@ -1100,7 +1079,7 @@ impl ProvenanceChain {
         self.hops.push(agent);
     }
 
-    /// Verify that the chain contains the expected agents.
+    /// Whether the (unverified) chain names `agent_name`.
     #[must_use]
     pub fn contains_agent(&self, agent_name: &str) -> bool {
         self.hops.iter().any(|h| h.name == agent_name)

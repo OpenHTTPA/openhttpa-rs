@@ -8,4 +8,9 @@
     <Description>OpenHTTPA C# Bindings via P/Invoke</Description>
   </PropertyGroup>
 
+  <!-- Projects of their own, not part of the library. -->
+  <ItemGroup>
+    <Compile Remove="tests/**;examples/**" />
+  </ItemGroup>
+
 </Project>

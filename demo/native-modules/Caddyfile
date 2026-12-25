@@ -12,13 +12,6 @@
 
     header Attest-Versions "openhttpa"
 
-    # Handshake endpoint
-    handle /api/attest {
-        openhttpa {
-            mode handshake
-        }
-    }
-
     # Opportunistic upgrade probing
     @options {
         method OPTIONS

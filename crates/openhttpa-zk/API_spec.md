@@ -9,6 +9,11 @@
 
 ## Overview
 
+> **Status: experimental.** The guest checks only that `report_data` matches the supplied transcript
+> and data. It does not verify the TEE quote, so anyone could produce such a proof. It therefore
+> commits `is_valid = false`, and `ZkVerifier::verify` rejects every real proof. The capabilities
+> below are the design goal. Debug builds without the `zk` feature simulate proofs for development.
+
 `openhttpa-zk` provides **Zero-Knowledge proving and verification** for the OpenHTTPA protocol using RISC Zero STARK proofs. It enables:
 
 - **ZK-Aggregated Attestation (ZAA)**: Compresses a multi-KB Intel DCAP quote into a concise STARK receipt, eliminating the need for verifiers to re-run the full certificate-chain validation.
@@ -121,7 +126,7 @@ pub struct VaiInput {
 }
 ```
 
-Embedded in `ZkInput.vai_data` for `ZkMode::VerifiedAi`. The ZK guest verifies that the model identified by `model_id` could produce `output_hash` from `input_hash`.
+Embedded in `ZkInput.vai_data` for `ZkMode::VerifiedAi`. The guest binds the three hashes to the session. It does **not** run the model, so the proof does not show that the model produced the output. That rests on the attested server that supplied the hashes.
 
 ### `VaiOutput`
 

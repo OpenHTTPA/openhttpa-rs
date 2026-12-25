@@ -55,8 +55,6 @@ paths-ignore:
   - '**/.cargo/**'
   # RISC Zero guest build outputs (OUT_DIR expansion).
   - crates/openhttpa-zk/methods
-  - crates/openhttpa-contract/cache
-  - crates/openhttpa-contract/out
 
   # ── Third-party vendored code ─────────────────────────────────────────────
   - node_modules

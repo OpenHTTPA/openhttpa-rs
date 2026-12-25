@@ -4,6 +4,19 @@ version.workspace = true
 edition.workspace = true
 publish = false
 license.workspace = true
+
+[features]
+# Tests that need a real TDX or SEV-SNP guest (tests/tee_hardware.rs), some
+# also with an NVIDIA GPU (tests/gpu_hardware.rs).
+tee-hardware = [
+    "openhttpa-tee/tdx",
+    "openhttpa-tee/sev_snp",
+    "openhttpa-tee/nvidia_gpu",
+    "openhttpa-attestation/tdx_dcap",
+    "openhttpa-attestation/amd_snp",
+    "openhttpa-attestation/nvidia_nras",
+]
+
 [dev-dependencies]
 openhttpa-core = { workspace = true }
 openhttpa-server = { workspace = true }
@@ -18,8 +31,12 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 axum = { workspace = true }
 hyper = { workspace = true, features = ["full"] }
+futures = { workspace = true }
+http = { workspace = true }
 http-body-util = "0.1"
 bytes = { workspace = true }
+base64ct = { workspace = true }
+tokio-tungstenite = "0.29"
 openhttpa-headers = { path = "../../crates/openhttpa-headers" }
 serde_json = "1.0"
 hex = "0.4"
@@ -31,3 +48,4 @@ openhttpa-spiffe = { path = "../../crates/openhttpa-spiffe" }
 openhttpa-telemetry = { path = "../../crates/openhttpa-telemetry" }
 hpke.workspace = true
 rand = "0.9"
+tempfile = "3"

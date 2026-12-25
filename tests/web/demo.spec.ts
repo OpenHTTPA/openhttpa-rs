@@ -92,22 +92,18 @@ test.describe('Backend API', () => {
 
   // ── /api/result ────────────────────────────────────────────────────────────
 
-  test('GET /api/result returns encrypted result wrapper', async ({ request }) => {
-    // 1. Handshake to get a session
+  test('GET /api/result refuses a request without an Attest-Ticket', async ({ request }) => {
     const hres = await request.post('/api/attest', {
-      data: { client_random: randHex(32), ecdhe_public: randHex(32), mlkem_public: MOCK_MLKEM_PK },
+      data: {
+        client_random: randHex(32),
+        client_challenge: randHex(48),
+        ecdhe_public: randHex(32),
+        mlkem_public: MOCK_MLKEM_PK,
+      },
     });
     const { base_id } = await hres.json();
-
-    // 2. GET result with session header
-    const res = await request.get('/api/result', {
-      headers: { 'Attest-Base-ID': base_id },
-    });
-    expect(res.ok()).toBeTruthy();
-
-    const body = await res.json();
-    expect(typeof body.ciphertext).toBe('string');
-    expect(body.ciphertext.length).toBeGreaterThan(0);
+    const res = await request.get('/api/result', { headers: { 'Attest-Base-ID': base_id } });
+    expect(res.status()).toBe(401);
   });
 
   // ── /api/attest ────────────────────────────────────────────────────────────
@@ -121,9 +117,17 @@ test.describe('Backend API', () => {
     const res = await request.post('/api/attest', {
       data: {
         client_random: randHex(16), // only 16 bytes — should be 32
+        client_challenge: randHex(48),
         ecdhe_public: randHex(32),
         mlkem_public: MOCK_MLKEM_PK,
       },
+    });
+    expect([400, 422]).toContain(res.status());
+  });
+
+  test('POST /api/attest rejects a missing client_challenge', async ({ request }) => {
+    const res = await request.post('/api/attest', {
+      data: { client_random: randHex(32), ecdhe_public: randHex(32), mlkem_public: MOCK_MLKEM_PK },
     });
     expect([400, 422]).toContain(res.status());
   });
@@ -132,6 +136,7 @@ test.describe('Backend API', () => {
     const res = await request.post('/api/attest', {
       data: {
         client_random: randHex(32),
+        client_challenge: randHex(48),
         ecdhe_public: randHex(32),
         mlkem_public: randHex(100), // wrong size
       },
@@ -145,6 +150,7 @@ test.describe('Backend API', () => {
     const res = await request.post('/api/attest', {
       data: {
         client_random: randHex(32),
+        client_challenge: randHex(48),
         ecdhe_public: randHex(32),
         mlkem_public: MOCK_MLKEM_PK,
       },
@@ -240,7 +246,7 @@ test.describe('Frontend UI', () => {
     await assertNoProtocolErrors(page);
 
     await page.click('text=Compute Sum');
-    await expect(page.locator('#rpanel')).toHaveClass(/vis/, { timeout: 15000 });
+    await expect(page.locator('#rpanel')).toBeVisible({ timeout: 15000 });
     await assertNoProtocolErrors(page);
   });
 
@@ -282,15 +288,14 @@ test.describe('Frontend UI', () => {
     await assertNoProtocolErrors(page);
 
     // 4. Verify result panel appears and contains correct sum
-    await expect(page.locator('#rpanel')).toHaveClass(/vis/);
+    await expect(page.locator('#rpanel')).toBeVisible();
     await expect(page.locator('#sum')).toHaveText('60');
     await expect(page.locator('#parties')).toHaveText('3');
 
     // 5. Verify in protocol log that real encryption was used for result (TrS)
     const log = page.locator('#plog');
-    await expect(log).toContainText(/<- 200 OK \[AEAD-encrypted body\]/i);
-    await expect(log).toContainText(/aes-256-gcm: decrypt/i);
-    await expect(log).toContainText(/Unseal successful/i);
+    await expect(log).toContainText(/← 200 OK \[AEAD-encrypted body\]/i);
+    await expect(log).toContainText(/Result received and opened/i);
 
     // Explicitly check for error markers in the protocol log
     const logText = await log.innerText();
@@ -309,10 +314,10 @@ test.describe('Frontend UI', () => {
     await page.selectOption('#mcp-tool', 'tools/list');
 
     // 3. Click Call MCP
-    await page.click('text=Execute Confidential Tool');
+    await page.click('text=Call tool');
 
     // 4. Verify result panel appears and DOES NOT contain error
-    await expect(page.locator('#mcp-res-panel')).toHaveClass(/vis/, { timeout: 15000 });
+    await expect(page.locator('#mcp-res-panel')).toBeVisible({ timeout: 15000 });
     const resultText = await page.locator('#mcp-result').textContent();
     console.log(`MCP RESULT: ${resultText}`);
 
@@ -334,9 +339,9 @@ test.describe('Frontend UI', () => {
 
     await page.selectOption('#mcp-tool', 'secure_sum');
     await page.fill('#mcp-args', '{"party_id": "alice", "value": 100}');
-    await page.click('text=Execute Confidential Tool');
+    await page.click('text=Call tool');
 
-    await expect(page.locator('#mcp-res-panel')).toHaveClass(/vis/, { timeout: 15000 });
+    await expect(page.locator('#mcp-res-panel')).toBeVisible({ timeout: 15000 });
     const resultText = await page.locator('#mcp-result').textContent();
     const data = JSON.parse(resultText!);
     expect(data.error).toBeUndefined();
@@ -352,9 +357,9 @@ test.describe('Frontend UI', () => {
 
     await page.selectOption('#mcp-tool', 'secure_average');
     await page.fill('#mcp-args', '{"party_id": "bob", "value": 50}');
-    await page.click('text=Execute Confidential Tool');
+    await page.click('text=Call tool');
 
-    await expect(page.locator('#mcp-res-panel')).toHaveClass(/vis/, { timeout: 15000 });
+    await expect(page.locator('#mcp-res-panel')).toBeVisible({ timeout: 15000 });
     const resultText = await page.locator('#mcp-result').textContent();
     const data = JSON.parse(resultText!);
     expect(data.error).toBeUndefined();
@@ -370,9 +375,9 @@ test.describe('Frontend UI', () => {
 
     await page.selectOption('#mcp-tool', 'secure_variance');
     await page.fill('#mcp-args', '{"party_id": "charlie", "value": 200}');
-    await page.click('text=Execute Confidential Tool');
+    await page.click('text=Call tool');
 
-    await expect(page.locator('#mcp-res-panel')).toHaveClass(/vis/, { timeout: 15000 });
+    await expect(page.locator('#mcp-res-panel')).toBeVisible({ timeout: 15000 });
     const resultText = await page.locator('#mcp-result').textContent();
     const data = JSON.parse(resultText!);
     expect(data.error).toBeUndefined();
@@ -386,7 +391,7 @@ test.describe('Frontend UI', () => {
     await page.selectOption('#mcp-tool', 'tools/list');
 
     // 2. Click Execute
-    await page.click('text=Execute Confidential Tool');
+    await page.click('text=Call tool');
 
     // 3. Verify Log shows auto-handshake
     const log = page.locator('#plog');
@@ -394,7 +399,7 @@ test.describe('Frontend UI', () => {
     await expect(page.locator('#wasm-status')).toContainText(/Session ready/i, { timeout: 30000 });
 
     // 4. Verify Success
-    await expect(page.locator('#mcp-res-panel')).toHaveClass(/vis/, { timeout: 20000 });
+    await expect(page.locator('#mcp-res-panel')).toBeVisible({ timeout: 20000 });
     await assertNoProtocolErrors(page);
   });
 
@@ -434,7 +439,7 @@ test.describe('Frontend UI', () => {
 
     // 2. RELOAD page to clear window.WASM_SESSION
     await page.reload();
-    await expect(page.locator('#wasm-status')).toContainText(/Wasm loaded/i, { timeout: 15000 });
+    await expect(page.locator('#wasm-status')).toContainText(/No session yet/i, { timeout: 15000 });
 
     // 3. Click Compute Sum without handshake
     await page.click('text=Compute Sum');
@@ -445,7 +450,7 @@ test.describe('Frontend UI', () => {
     await expect(page.locator('#wasm-status')).toContainText(/Session ready/i, { timeout: 30000 });
 
     // 5. Verify Success (allow for small UI delay)
-    await expect(page.locator('#rpanel')).toHaveClass(/vis/, { timeout: 20000 });
+    await expect(page.locator('#rpanel')).toBeVisible({ timeout: 20000 });
     await expect(page.locator('#sum')).toContainText('50', { timeout: 10000 });
     await assertNoProtocolErrors(page);
   });

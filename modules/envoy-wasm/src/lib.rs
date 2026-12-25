@@ -19,16 +19,14 @@ impl Context for OpenHttpaFilter {}
 
 impl HttpContext for OpenHttpaFilter {
     fn on_http_request_headers(&mut self, _: usize, _: bool) -> Action {
-        if let Some(attest_version) = self.get_http_request_header("Attest-Versions") {
-            info!(
-                "[{}] Detected OpenHTTPA request with Attest-Versions: {}",
-                self.context_id, attest_version
-            );
-
-            if process_openhttpa_headers(&attest_version) {
-                self.set_http_request_header("X-OpenHTTPA-Proxied", Some("true"));
-            }
+        let versions = self.get_http_request_header("Attest-Versions");
+        let detected = versions.as_deref().is_some_and(process_openhttpa_headers);
+        if detected {
+            info!("[{}] OpenHTTPA request", self.context_id);
         }
+        // A hint for routing, not proof of attestation. Also overwrites a value
+        // sent by the client.
+        self.set_http_request_header("X-OpenHTTPA-Proxied", detected.then_some("true"));
         Action::Continue
     }
 

@@ -4,18 +4,15 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 use async_trait::async_trait;
-use axum::extract::ws::WebSocketUpgrade;
 use axum::{
     Router,
     extract::{FromRef, Json, State},
-    http::{HeaderMap, HeaderName, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderName, StatusCode, header::CONTENT_TYPE},
     response::IntoResponse,
     routing::{get, post},
 };
-use http::HeaderValue;
 use openhttpa_attestation::MockVerifier;
 use openhttpa_core::handshake::AtHsExecutor;
-use openhttpa_core::session::{AttestSession, ReplayStrategy};
 use openhttpa_mcp::server::{McpTool, OpenHttpaMcpServer};
 use openhttpa_proto::ProtocolVersion;
 use openhttpa_server::{
@@ -24,14 +21,18 @@ use openhttpa_server::{
     handlers::{
         AtHsHandlerState, ChallengeKey, PreflightHandlerState, aths_handler, preflight_handler,
     },
+    json_handshake::{
+        JsonHandshake, JsonHandshakeError, JsonHandshakeRequest, JsonHandshakeResponse,
+    },
 };
-use openhttpa_tee::{TeeConfig, TeeProvider, detect_best_provider};
+use openhttpa_tee::{QuoteRequest, TeeConfig, TeeProvider, detect_best_provider};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha512};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::broadcast};
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Clone)]
 struct AppState(Arc<DemoState>);
@@ -57,6 +58,7 @@ struct DemoState {
     ws_state: Arc<AttestWsState<WsChatHandler>>,
     preflight_state: Arc<PreflightHandlerState>,
     tee_type: openhttpa_proto::QuoteType,
+    tee_is_mock: bool,
     identity_key: Arc<openhttpa_crypto::pqc::MlDsaKeyPair>,
     oracle_node: Arc<openhttpa_oracle::oracle::OracleNode>,
     ticket_engine: Arc<openhttpa_core::session::ticket::TicketEngine>,
@@ -88,17 +90,19 @@ impl Default for DemoState {
         let aths_executor = Arc::new(aths_executor);
 
         // Use auto-detection for the TEE provider.
-        // For the demo, we allow fallback to Mock but will flag it in the UI.
+        // Debug builds may fall back to Mock, flagged in the UI. Release builds
+        // reject `allow_mock` outright, so asking for it would hide real hardware.
         let tee_config = TeeConfig {
-            allow_mock: true,
+            allow_mock: cfg!(debug_assertions),
             ..Default::default()
         };
-        let tee_provider =
-            detect_best_provider(&tee_config).expect("TEE detection failed even with mock enabled");
+        let tee_provider = detect_best_provider(&tee_config).expect("no usable TEE provider");
 
         // For the demo/test environment, we always want a composite CPU+GPU view if possible.
         // If we are in mock mode, we force a composite of TDX + NVIDIA GPU.
-        let composite_tee = if tee_provider.quote_type() == openhttpa_proto::QuoteType::Mock {
+        // Record this before the relabelling below, which makes `tee_type` say TDX.
+        let tee_is_mock = tee_provider.quote_type() == openhttpa_proto::QuoteType::Mock;
+        let composite_tee = if tee_is_mock {
             Arc::new(openhttpa_tee::provider::CompositeTeeProvider::new(vec![
                 Arc::new(openhttpa_tee::mock::MockTeeProvider::with_override(
                     openhttpa_proto::QuoteType::Tdx,
@@ -130,7 +134,6 @@ impl Default for DemoState {
             // debug builds only. NEVER use an all-zero key in production.
             challenge_key: challenge_key.clone(),
             identity_key: Some(identity_key.clone()),
-            hpke_key: None,
         });
 
         let (tx, _rx) = broadcast::channel::<WsPayload>(100);
@@ -154,6 +157,7 @@ impl Default for DemoState {
             ws_state,
             preflight_state,
             tee_type,
+            tee_is_mock,
             identity_key: identity_key.clone(),
             oracle_node: Arc::new(openhttpa_oracle::oracle::OracleNode::new(
                 composite_tee.clone(),
@@ -295,7 +299,8 @@ async fn submit(
     let mut parties = state.parties.write().expect("Lock poisoned");
     let party_id = req.party_id.clone();
     parties.insert(req.party_id, req.value);
-    info!("Received submission from {}: {}", party_id, req.value);
+    // Never log the value: the parties are told nobody else sees it.
+    info!("Received submission from {}", party_id);
     session.seal(&SubmitResponse {
         ok: true,
         status: "success".to_string(),
@@ -306,12 +311,38 @@ async fn submit(
 async fn result(State(state): State<AppState>, session: OpenHttpaSession) -> impl IntoResponse {
     let parties = state.parties.read().expect("Lock poisoned");
     let sum: i64 = parties.values().sum();
-    info!("Current MPC sum: {}", sum);
-    session.seal(&serde_json::json!({
-        "sum": sum,
-        "party_count": parties.len(),
-        "attestation_quote": "dGVzdC1xdW90ZQ==" // mock quote
-    }))
+    let party_count = parties.len();
+    drop(parties);
+    // Evidence for this result in this session.
+    let transcript = match session.transcript_hash() {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    let report_data = Sha512::new()
+        .chain_update(b"openhttpa demo sum v1")
+        .chain_update(transcript)
+        .chain_update(sum.to_be_bytes())
+        .chain_update((party_count as u64).to_be_bytes())
+        .finalize()
+        .into();
+    let quote = match state
+        .aths_state
+        .tee_provider
+        .generate_quote(&QuoteRequest { report_data })
+    {
+        Ok(quote) => quote,
+        Err(e) => {
+            error!("Quote generation failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    session
+        .seal(&serde_json::json!({
+            "sum": sum,
+            "party_count": party_count,
+            "attestation_quote": quote.raw_base64(),
+        }))
+        .into_response()
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -320,7 +351,7 @@ async fn health(State(state): State<AppState>) -> Response {
         Json(serde_json::json!({
             "status": "ok",
             "tee": state.tee_type.to_string(),
-            "is_mock": state.tee_type == openhttpa_proto::QuoteType::Mock,
+            "is_mock": state.tee_is_mock,
             "pqc_pub_key": hex::encode(&state.identity_key.public_key),
         })),
     )
@@ -330,7 +361,7 @@ async fn health(State(state): State<AppState>) -> Response {
 async fn status(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "tee_type": state.tee_type.to_string(),
-        "is_mock": state.tee_type == openhttpa_proto::QuoteType::Mock,
+        "is_mock": state.tee_is_mock,
         "registry_size": state.registry.len(),
         "party_count": state.parties.read().expect("Lock poisoned").len(),
     }))
@@ -443,13 +474,19 @@ async fn chat_handle(
             last_msg,
         ];
 
-        let token_stream = futures::stream::iter(tokens.into_iter().map(|t| {
+        use futures::StreamExt as _;
+        // Spread out like the output of a model.
+        let tokens = futures::stream::iter(tokens).then(|t| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+            t
+        });
+        let token_stream = tokens.map(|t| {
             Ok::<_, openhttpa_server::LlmError>(serde_json::json!({
                 "choices": [{
                     "delta": { "content": t }
                 }]
             }))
-        }));
+        });
 
         return session.seal_stream(token_stream);
     }
@@ -475,7 +512,6 @@ async fn chat_handle(
 #[derive(Serialize)]
 struct SwarmReport {
     agent_count: usize,
-    success_rate: f64,
     logs: Vec<String>,
     provenance: Vec<openhttpa_proto::AgentMetadata>,
 }
@@ -648,7 +684,7 @@ async fn simulate_swarm(State(_state): State<AppState>) -> impl IntoResponse {
             .await
             .expect("Registry registration failed");
         agents.push(node);
-        logs.push(format!("Registered {} in the mesh (TEE verified)", name));
+        logs.push(format!("Registered {} in the mesh", name));
     }
 
     logs.push("Performing mutual attestation between Agent-0 and Agent-5...".to_string());
@@ -660,220 +696,54 @@ async fn simulate_swarm(State(_state): State<AppState>) -> impl IntoResponse {
                 "✓ Handshake successful: Transcript bound to {}",
                 hex::encode(&session.session.state().id.to_string().as_bytes()[0..8])
             ));
-            logs.push("✓ Mutual attestation verified: Both agents running in TEE".to_string());
+            logs.push("✓ Evidence accepted (simulated, no hardware behind it)".to_string());
         }
         Err(e) => {
             logs.push(format!("✗ Handshake failed: {}", e));
         }
     }
 
-    logs.push("Executing multi-hop tool delegation...".to_string());
-    logs.push("Coordinator -> Worker-3 -> Aggregator".to_string());
-    logs.push("✓ Confidential tunnel established (AES-256-GCM)".to_string());
-    logs.push("✓ Result aggregated: Pi \u{2248} 3.14159 (attested)".to_string());
-
-    // Generate a sample provenance chain for the visualizer
-    let mut provenance = vec![
-        agents[0].metadata().clone(),
-        agents[3].metadata().clone(),
-        agents[7].metadata().clone(),
-    ];
-
-    // Inject mock quotes so the UI shows "Verified"
-    for agent in &mut provenance {
-        agent.last_quote = Some(openhttpa_proto::AttestQuote {
-            quote_type: openhttpa_proto::QuoteType::Mock,
-            format: Default::default(),
-            raw: bytes::Bytes::from_static(b"MOCK_TEE_QUOTE_PROVENANCE_SIMULATION"),
-            qudd: bytes::Bytes::from_static(b"MOCK_QUDD_PROVENANCE_SIMULATION"),
-            collateral_uris: vec![],
-        });
-    }
+    // The two agents that met, each with a quote from the simulated TEE.
+    let provenance = [0, 5]
+        .map(|i| {
+            let mut agent = agents[i].metadata().clone();
+            let request = QuoteRequest {
+                report_data: Sha512::digest(agent.id.as_bytes()).into(),
+            };
+            agent.last_quote = tee.generate_quote(&request).ok();
+            agent
+        })
+        .to_vec();
 
     Json(SwarmReport {
         agent_count: 10,
-        success_rate: 1.0,
         logs,
         provenance,
     })
 }
 
-#[derive(Deserialize)]
-struct HandshakeRequest {
-    client_random: String,
-    client_challenge: Option<String>,
-    ecdhe_public: String,
-    mlkem_public: String,
-    cipher_suites: Option<Vec<String>>,
-    versions: Option<Vec<String>>,
-}
-
-#[derive(Serialize)]
-struct HandshakeResponse {
-    base_id: String,
-    server_ecdhe_public: String,
-    mlkem_ciphertext: String,
-    server_mlkem_ek: String,
-    server_random: String,
-    transcript_hash: String,
-    quotes: Vec<String>,
-    quote_type: String,
-    expires_in: u64,
-    cipher_suite: String,
-    version: String,
-}
-
-#[allow(clippy::result_large_err)]
 async fn aths_json(
     State(state): State<AppState>,
-    Json(req): Json<HandshakeRequest>,
-) -> Result<impl IntoResponse, Response> {
-    use openhttpa_core::handshake::{AtHsRequest, ClientKeyShare};
-    use openhttpa_proto::{CipherSuite, ProtocolVersion};
-
-    info!(
-        "Received AtHS JSON request for client_random: {}",
-        req.client_random
-    );
-
-    let client_random = hex::decode(&req.client_random).map_err(|e| {
-        info!("invalid client_random hex: {}", e);
-        (StatusCode::BAD_REQUEST, "invalid client_random").into_response()
-    })?;
-    let client_random: [u8; 32] = client_random.try_into().map_err(|_| {
-        info!("client_random must be 32 bytes");
-        (StatusCode::BAD_REQUEST, "client_random must be 32 bytes").into_response()
-    })?;
-
-    let client_challenge = if let Some(ref c) = req.client_challenge {
-        hex::decode(c).map_err(|_| {
-            (StatusCode::BAD_REQUEST, "invalid client_challenge hex").into_response()
-        })?
-    } else {
-        vec![0u8; 48]
-    };
-    let client_challenge: [u8; 48] = client_challenge.try_into().map_err(|_| {
-        (StatusCode::BAD_REQUEST, "client_challenge must be 48 bytes").into_response()
-    })?;
-
-    let ecdhe_public = hex::decode(&req.ecdhe_public).map_err(|e| {
-        info!("invalid ecdhe_public hex: {}", e);
-        (StatusCode::BAD_REQUEST, "invalid ecdhe_public").into_response()
-    })?;
-    if ecdhe_public.len() != 32 {
-        info!("ecdhe_public must be 32 bytes, got {}", ecdhe_public.len());
-        return Err((StatusCode::BAD_REQUEST, "ecdhe_public must be 32 bytes").into_response());
-    }
-
-    let mlkem_public = hex::decode(&req.mlkem_public).map_err(|e| {
-        info!("invalid mlkem_public hex: {}", e);
-        (StatusCode::BAD_REQUEST, "invalid mlkem_public").into_response()
-    })?;
-    if mlkem_public.len() != 1184 {
-        info!(
-            "mlkem_public must be 1184 bytes, got {}",
-            mlkem_public.len()
-        );
-        return Err((StatusCode::BAD_REQUEST, "mlkem_public must be 1184 bytes").into_response());
-    }
-
-    let client_share = ClientKeyShare {
-        ecdhe_public,
-        mlkem_public,
-        signature_alg: Some(openhttpa_core::handshake::SIG_ALG_ML_DSA_65),
-    };
-
-    let suites: Vec<CipherSuite> = req
-        .cipher_suites
-        .unwrap_or_default()
-        .iter()
-        .map(|s| {
-            s.parse()
-                .unwrap_or(CipherSuite::X25519MlKem768Aes256GcmSha384)
-        })
-        .collect();
-    let suites = if suites.is_empty() {
-        vec![CipherSuite::X25519MlKem768Aes256GcmSha384]
-    } else {
-        suites
-    };
-
-    let versions: Vec<ProtocolVersion> = req
-        .versions
-        .unwrap_or_default()
-        .iter()
-        .map(|v| v.parse().unwrap_or(ProtocolVersion::V2))
-        .collect();
-    let versions = if versions.is_empty() {
-        vec![ProtocolVersion::V2]
-    } else {
-        versions
-    };
-
+    Json(req): Json<JsonHandshakeRequest>,
+) -> Result<Json<JsonHandshakeResponse>, (StatusCode, String)> {
     let aths = &state.0.aths_state;
-    let (suite, version, server_share, result) = aths
-        .executor
-        .execute_server(
-            &AtHsRequest {
-                client_suites: &suites,
-                client_versions: &versions,
-                client_random: &client_random,
-                client_challenge: &client_challenge,
-                client_share: &client_share,
-                client_quotes: &[],
-                atb_ttl_secs: aths.atb_ttl.as_secs(),
-                provenance: None,
-            },
-            Some(&*aths.tee_provider),
-            aths.verifier.as_deref(),
-            aths.identity_key.as_deref(),
-        )
-        .await
-        .map_err(|e| {
-            info!("execute_server failed: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-        })?;
-
-    let session = AttestSession::new(
-        result.atb_id.clone(),
-        suite,
-        version,
-        result.session_keys.clone(),
-        std::time::Instant::now() + std::time::Duration::from_secs(3600),
-        ReplayStrategy::default(),
-        result.client_attestation_result.clone(),
-    );
-
-    if let Err(e) = state.registry.insert(session) {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, e).into_response());
-    }
-
-    info!("Handshake thash: {}", hex::encode(result.transcript_hash));
-    let resp = HandshakeResponse {
-        base_id: result.atb_id.to_string(),
-        server_ecdhe_public: hex::encode(server_share.ecdhe_public),
-        mlkem_ciphertext: hex::encode(server_share.mlkem_ciphertext),
-        server_mlkem_ek: hex::encode(server_share.mlkem_public),
-        server_random: hex::encode(result.server_random),
-        transcript_hash: hex::encode(result.transcript_hash),
-        quotes: if result.server_quotes.is_empty() {
-            vec!["dGVzdC1xdW90ZQ==".to_owned()] // Default test-quote
-        } else {
-            result
-                .server_quotes
-                .iter()
-                .map(|q| {
-                    use base64ct::{Base64, Encoding};
-                    Base64::encode_string(&q.raw)
-                })
-                .collect()
-        },
-        quote_type: state.tee_type.to_string(),
-        expires_in: 3600,
-        cipher_suite: suite.to_string(),
-        version: version.to_string(),
+    let handshake = JsonHandshake {
+        executor: &aths.executor,
+        registry: &state.registry,
+        tee: &*aths.tee_provider,
+        verifier: aths.verifier.as_deref(),
+        identity_key: aths.identity_key.as_deref(),
+        ttl: aths.atb_ttl,
     };
-    Ok(Json(resp))
+    handshake.answer(&req).await.map(Json).map_err(|e| {
+        warn!("handshake failed: {e}");
+        let status = match e {
+            JsonHandshakeError::Invalid(_) => StatusCode::BAD_REQUEST,
+            JsonHandshakeError::Handshake(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            JsonHandshakeError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        (status, e.to_string())
+    })
 }
 
 type Response = axum::response::Response;
@@ -901,7 +771,10 @@ async fn a2a_handle(
     session: OpenHttpaSession,
     EncryptedJson(msg): EncryptedJson<serde_json::Value>,
 ) -> impl IntoResponse {
-    info!("Received A2A message: {:?}", msg);
+    info!(
+        "Received A2A message ({} fields)",
+        msg.as_object().map_or(0, |m| m.len())
+    );
     session.seal(
         &serde_json::json!({ "status": "delivered", "response": "Message received by agent" }),
     )
@@ -922,7 +795,7 @@ impl AttestWsHandler for WsChatHandler {
                     match msg {
                         Some(Ok(payload)) => {
                             match &payload {
-                                WsPayload::Text(text) => info!("Broadcast Text: {}", text),
+                                WsPayload::Text(text) => info!("Broadcast Text: {} bytes", text.len()),
                                 WsPayload::Binary(data) => info!("Broadcast Binary: {} bytes", data.len()),
                                 WsPayload::Close => {
                                     info!("WebSocket closed");
@@ -955,96 +828,6 @@ impl AttestWsHandler for WsChatHandler {
             }
         }
     }
-}
-
-async fn ws_upgrade_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AttestWsState<WsChatHandler>>>,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let mut final_headers = headers.clone();
-    let mut selected_proto = None;
-    let mut selected_atb_id: Option<String> = None;
-
-    if let Some(proto_hdr) = headers.get("Sec-WebSocket-Protocol") {
-        let proto_str = proto_hdr.to_str().unwrap_or("");
-        debug!("Sec-WebSocket-Protocol: {}", proto_str);
-        for p in proto_str.split(',').map(|s| s.trim()) {
-            if p.starts_with("atb-id-") {
-                selected_proto = Some(p.to_string());
-                debug!("Found AtB proto: {}", p);
-                break;
-            }
-        }
-    }
-
-    // Detailed header logging for debugging
-    debug!("WS Upgrade Headers: {:?}", headers);
-    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
-        info!("WS Upgrade Origin: {:?}", origin);
-    }
-
-    // Also check query param (more reliable)
-    if let Some(atb_id_raw) = params.get("atb-id") {
-        let atb_id = atb_id_raw.trim();
-        info!("Found AtB in query: {}", atb_id);
-        selected_atb_id = Some(atb_id.to_string());
-    } else if let Some(ref p) = selected_proto {
-        selected_atb_id = Some(p[7..].to_string());
-    }
-
-    if let Some(ref atb_id) = selected_atb_id {
-        if let Ok(hv) = HeaderValue::from_str(atb_id) {
-            final_headers.insert("Attest-Base-ID", hv);
-            info!("WebSocket upgrade for AtB: {}", atb_id);
-
-            // Check if session actually exists in registry before forwarding
-            if let Ok(atb_uuid) = atb_id.parse::<openhttpa_proto::AtbId>() {
-                if let Some(session) = state.registry.get(&atb_uuid) {
-                    info!("Found session in registry for WS upgrade: {}", atb_id);
-                    if !session.is_alive() {
-                        warn!("Session {} exists but is NOT alive (expired)", atb_id);
-                    }
-                } else {
-                    warn!(
-                        "WebSocket upgrade failed: Session {} not found in registry (total sessions: {})",
-                        atb_id,
-                        state.registry.len()
-                    );
-                }
-            } else {
-                warn!(
-                    "WebSocket upgrade failed: Invalid UUID format for AtB ID: {}",
-                    atb_id
-                );
-            }
-        } else {
-            warn!(
-                "Invalid Attest-Base-ID in upgrade (header value conversion failed): {}",
-                atb_id
-            );
-        }
-    } else {
-        warn!(
-            "WebSocket upgrade attempted without AtB ID (missing both query 'atb-id' and Sec-WebSocket-Protocol header)"
-        );
-    }
-
-    // Forward optional client-generated per-WS HKDF salt (`ws-salt` query param)
-    if let Some(ws_salt_raw) = params.get("ws-salt")
-        && let Ok(hv) = HeaderValue::from_str(ws_salt_raw.trim())
-    {
-        final_headers.insert("Attest-WS-Salt", hv);
-    }
-
-    let ws = match selected_proto {
-        Some(p) => ws.protocols([p]),
-        None => ws,
-    };
-
-    info!("Forwarding to attested_ws_upgrade");
-    attested_ws_upgrade(ws, State(state), final_headers).await
 }
 
 async fn fallback_handler(req: axum::extract::Request) -> impl IntoResponse {
@@ -1138,7 +921,7 @@ async fn main() {
         .route("/echo", post(echo))
         .route("/oracle/fetch", post(oracle_fetch))
         .route("/chat", post(chat_handle))
-        .route("/ws", get(ws_upgrade_handler))
+        .route("/ws", get(attested_ws_upgrade::<WsChatHandler>))
         .route("/status", get(status))
         .route("/swarm/simulate", post(simulate_swarm))
         .route("/ticket", post(get_ticket))
@@ -1197,6 +980,7 @@ mod tests {
     use axum::body::Body;
     use http::{Method, Request, StatusCode};
     use openhttpa_core::handshake::SessionKeys;
+    use openhttpa_core::session::{AttestSession, ReplayStrategy};
     use tower::ServiceExt;
 
     async fn make_app() -> Router {
@@ -1224,6 +1008,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// The mock is relabelled as TDX for the composite view. The UI shows
+    /// "Hardware Verified" unless `is_mock` is still reported.
+    #[tokio::test]
+    async fn mock_tee_is_never_reported_as_hardware() {
+        let app = make_app().await;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["is_mock"], true, "{json}");
     }
 
     #[tokio::test]
@@ -1329,7 +1134,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_counter_desync_behavior() {
+    async fn answers_need_a_ticket_and_belong_to_one_request() {
         // SAFETY: single-threaded test context.
         unsafe { std::env::set_var("OPENHTTPA_ALLOW_MOCK_HARDWARE", "1") };
         let state = AppState(Arc::new(DemoState::default()));
@@ -1339,19 +1144,13 @@ mod tests {
             .with_state(state.clone());
 
         let base_id = openhttpa_proto::AtbId::new();
-        let c_write_key: [u8; 32] = rand::random();
-        let s_write_key: [u8; 32] = rand::random();
-        let c_write_iv: [u8; 12] = rand::random();
-        let s_write_iv: [u8; 12] = rand::random();
-        let c_mac_key: [u8; 48] = std::array::from_fn::<u8, 48, _>(|_| rand::random());
-
         let keys = SessionKeys {
             master_secret: std::array::from_fn::<u8, 48, _>(|_| rand::random()).to_vec(),
-            client_write_key: c_write_key.to_vec(),
-            server_write_key: s_write_key.to_vec(),
-            client_write_iv: c_write_iv.to_vec(),
-            server_write_iv: s_write_iv.to_vec(),
-            client_mac_key: c_mac_key.to_vec(),
+            client_write_key: rand::random::<[u8; 32]>().to_vec(),
+            server_write_key: rand::random::<[u8; 32]>().to_vec(),
+            client_write_iv: rand::random::<[u8; 12]>().to_vec(),
+            server_write_iv: rand::random::<[u8; 12]>().to_vec(),
+            client_mac_key: std::array::from_fn::<u8, 48, _>(|_| rand::random()).to_vec(),
             server_mac_key: std::array::from_fn::<u8, 48, _>(|_| rand::random()).to_vec(),
             resumption_master_secret: std::array::from_fn::<u8, 48, _>(|_| rand::random()).to_vec(),
             transcript_hash: std::array::from_fn::<u8, 48, _>(|_| rand::random()),
@@ -1367,123 +1166,62 @@ mod tests {
         );
         state
             .registry
-            .insert(session)
+            .insert(session.clone())
             .expect("test session insert failed");
 
-        let base_id_str = base_id.to_string();
-        let client_mac_key = c_mac_key.to_vec();
-        let plaintext = serde_json::json!({ "party_id": "alice", "value": 42 }).to_string();
-
-        use openhttpa_crypto::aead::{AeadAlgorithm, BoundAeadKey};
-        let client_key_bytes = c_write_key.to_vec();
-        let client_iv_bytes: [u8; 12] = c_write_iv;
-        let sealer =
-            BoundAeadKey::new(AeadAlgorithm::Aes256Gcm, &client_key_bytes, client_iv_bytes)
+        let send = |method: Method, path: &'static str, body: Option<serde_json::Value>| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("content-type", "application/json".parse().unwrap());
+            let plaintext = body.map(|b| b.to_string()).unwrap_or_default();
+            let (request, sealed) = session
+                .seal_request(
+                    method.as_str(),
+                    path,
+                    None,
+                    "localhost",
+                    &mut headers,
+                    plaintext.as_bytes(),
+                    None,
+                )
                 .unwrap();
+            headers.insert("host", "localhost".parse().unwrap());
+            let body = serde_json::json!({ "ciphertext": hex::encode(sealed) }).to_string();
+            let mut req = Request::new(Body::from(body));
+            *req.method_mut() = method;
+            *req.uri_mut() = path.parse().unwrap();
+            *req.headers_mut() = headers;
+            let app = app.clone();
+            async move { (request, app.oneshot(req).await.unwrap()) }
+        };
 
-        let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
-        aad.extend_from_slice(base_id_str.as_bytes());
-        let mut data = plaintext.as_bytes().to_vec();
-        sealer.seal(&aad, &mut data).unwrap(); // Nonce 1
-
-        let body = serde_json::json!({ "ciphertext": hex::encode(data) }).to_string();
-
-        use hmac::{Hmac, KeyInit, Mac};
-        use sha2::Sha384;
-        let mut hmac = Hmac::<Sha384>::new_from_slice(&client_mac_key).unwrap();
-        let mut header_map = http::HeaderMap::new();
-        header_map.insert("Attest-Base-ID", base_id_str.parse().unwrap());
-        header_map.insert("content-type", "application/json".parse().unwrap());
-
-        // Bind method and path for semantic integrity (H-01).
-        let ahl = openhttpa_headers::canonicalize_ahl(
-            "POST",
-            "/api/submit",
-            None,
-            "localhost",
-            &header_map,
-        )
-        .unwrap();
-        hmac.update(&1u64.to_be_bytes());
-        hmac.update(&ahl);
-        let mac = hmac.finalize().into_bytes();
-
-        // Use standard binary encoding (M-02).
-        let ticket_bin = openhttpa_headers::encode_attest_ticket(1, &mac, None);
-
-        // 1. Submit (uses nonce 1)
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/submit")
-                    .header("Host", "localhost")
-                    .header("Attest-Base-ID", &base_id_str)
-                    .header("Attest-Ticket", ticket_bin)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let vote = serde_json::json!({ "party_id": "alice", "value": 42 });
+        let (_, resp) = send(Method::POST, "/api/submit", Some(vote)).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 2. Result (uses nonce 1 implicitly for response? No, server counter starts at 1)
-        // The server should have incremented its server_counter to 2 now.
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/result")
-                    .header("Host", "localhost")
-                    .header("Attest-Base-ID", &base_id_str)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        // The session ID is sent in the clear, so it must not be enough.
+        let bare = Request::builder()
+            .uri("/api/result")
+            .header("Host", "localhost")
+            .header("Attest-Base-ID", base_id.to_string())
+            .body(Body::empty())
             .unwrap();
+        let resp = app.clone().oneshot(bare).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let (request, resp) = send(Method::GET, "/api/result", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
-
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
             .unwrap();
-        let res_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-        let ciphertext_hex = res_json["ciphertext"].as_str().unwrap();
-        let mut ciphertext = hex::decode(ciphertext_hex).unwrap();
-
-        // If we try to decrypt with nonce 1, it should FAIL because server used nonce 2
-        let server_key_bytes = s_write_key.to_vec();
-        let server_iv_bytes: [u8; 12] = s_write_iv;
-        let unsealer =
-            BoundAeadKey::new(AeadAlgorithm::Aes256Gcm, &server_key_bytes, server_iv_bytes)
-                .unwrap();
-        // Counter 1
-        let mut nonce1 = [0u8; 12];
-        nonce1.copy_from_slice(&server_iv_bytes);
-        nonce1[11] ^= 1;
-
-        let res = unsealer.open(
-            &openhttpa_crypto::aead::AeadNonce::from_slice(&nonce1).unwrap(),
-            &aad,
-            &mut ciphertext,
-        );
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let nonce = body["nonce"].as_u64().unwrap();
+        let ciphertext = hex::decode(body["ciphertext"].as_str().unwrap()).unwrap();
         assert!(
-            res.is_err(),
-            "Decryption with nonce 1 should fail because server incremented counter to 2 after /api/submit response"
+            session
+                .open_response(request - 1, nonce, ciphertext.clone())
+                .is_err()
         );
-
-        // Counter 2 should work
-        let mut ciphertext = hex::decode(ciphertext_hex).unwrap();
-        let mut nonce2 = [0u8; 12];
-        nonce2.copy_from_slice(&server_iv_bytes);
-        nonce2[11] ^= 2;
-        let res = unsealer.open(
-            &openhttpa_crypto::aead::AeadNonce::from_slice(&nonce2).unwrap(),
-            &aad,
-            &mut ciphertext,
-        );
-        assert!(res.is_ok(), "Decryption with nonce 2 should succeed");
+        assert!(session.open_response(request, nonce, ciphertext).is_ok());
     }
 
     #[tokio::test]

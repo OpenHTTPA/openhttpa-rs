@@ -33,6 +33,10 @@ export RISC0_SKIP_BUILD_KERNELS := 1
 # On non-hardware runners, we provide a dummy export path to allow compilation
 export OPTEE_CLIENT_EXPORT ?= /tmp
 
+# Opt-in openhttpa-server subsystems. The workspace build leaves them off, so
+# `clippy` and `test` cover them in a separate step.
+SERVER_OPT_IN_FEATURES := fabric,mesh,a2a
+
 # Paths and Commands
 DEMO_DIR := demo/multiparty-webapp
 DEMO_MAKE := $(MAKE) -C $(DEMO_DIR)
@@ -76,7 +80,7 @@ ci: ## Run all standard CI checks
 ci-tools: fmt audit check-bindings
 
 .PHONY: ci-rust
-ci-rust: clippy test test-rust-examples test-contracts
+ci-rust: clippy test test-rust-examples
 
 .PHONY: verify-core
 verify-core: format clippy build build-release test test-release ## Verify core Rust crates
@@ -124,7 +128,7 @@ verify-all: verify-core check-bindings verify-examples ci verify-pgp ## Exhausti
 	@echo "The OpenHTTPA project stack is verified for production readiness."
 
 .PHONY: ci-parallel
-ci-parallel: fmt audit clippy test test-rust-examples check-bindings test-contracts verify-pgp
+ci-parallel: fmt audit clippy test test-rust-examples check-bindings verify-pgp
 
 ## -- Development --
 
@@ -154,12 +158,12 @@ ifeq ($(OS),Darwin)
         ZK_GPU_FEATURE := $(OPENHTTPA_ZK_GPU)
     endif
 
-    FEATURES := mock,nvidia_gpu
+    FEATURES := mock,nvidia_gpu,nvidia_nras
     ifneq ($(ZK_GPU_FEATURE),)
         FEATURES := $(FEATURES),$(ZK_GPU_FEATURE)
     endif
     # For clippy/docs, we prefer a stable baseline unless explicitly testing GPU code
-    CLIPPY_FEATURES := --features mock,nvidia_gpu,ita,maa
+    CLIPPY_FEATURES := --features mock,nvidia_gpu,nvidia_nras,ita,maa
     ifneq ($(ZK_GPU_FEATURE),)
         # Only add ZK GPU to clippy if we are explicitly building ZK
         ifeq ($(OPENHTTPA_SKIP_ZK_BUILD),0)
@@ -190,13 +194,13 @@ else
     endif
 
     # Exclude broken 'sgx' feature from automated CI checks for now
-    FEATURES := mock,tdx,sev_snp,trustzone,nvidia_gpu
+    FEATURES := mock,tdx,sev_snp,trustzone,nvidia_gpu,nvidia_nras
     ifneq ($(ZK_GPU_FEATURE),)
         FEATURES := $(FEATURES),$(ZK_GPU_FEATURE)
     endif
 
     # Core features that are safe for all runners
-    BASE_CLIPPY_FEATURES := mock,tdx,sev_snp,trustzone,nvidia_gpu,ita,maa
+    BASE_CLIPPY_FEATURES := mock,tdx,sev_snp,trustzone,nvidia_gpu,nvidia_nras,ita,maa
     CLIPPY_FEATURES := --features $(BASE_CLIPPY_FEATURES)
     ifneq ($(ZK_GPU_FEATURE),)
         # Only add ZK GPU to clippy if we are explicitly building ZK
@@ -239,6 +243,7 @@ build-release: ## Build all Rust crates (release)
 .PHONY: test
 test: ## Run all Rust tests (debug)
 	+RISC0_SKIP_BUILD_KERNELS=$(RISC0_SKIP_BUILD_KERNELS) cargo test --workspace --features $(FEATURES)
+	+RISC0_SKIP_BUILD_KERNELS=$(RISC0_SKIP_BUILD_KERNELS) cargo test -p openhttpa-server --features $(SERVER_OPT_IN_FEATURES)
 
 .PHONY: test-release
 test-release: ## Run all Rust tests (release)
@@ -273,6 +278,7 @@ check-examples: ## Verify all examples compile
 clippy: ## Run clippy lints (all features)
 	@mkdir -p /tmp/usr/lib
 	+OPENHTTPA_SKIP_ZK_BUILD=$(OPENHTTPA_SKIP_ZK_BUILD) RISC0_SKIP_BUILD=1 RISC0_SKIP_BUILD_KERNELS=1 rustup run stable cargo clippy --workspace --all-targets $(CLIPPY_FEATURES) -- -D warnings
+	+OPENHTTPA_SKIP_ZK_BUILD=$(OPENHTTPA_SKIP_ZK_BUILD) RISC0_SKIP_BUILD=1 RISC0_SKIP_BUILD_KERNELS=1 rustup run stable cargo clippy -p openhttpa-server --all-targets --features $(SERVER_OPT_IN_FEATURES) -- -D warnings
 
 node_modules: package.json pnpm-lock.yaml ## Ensure Node.js dependencies are installed
 	pnpm install
@@ -281,17 +287,11 @@ node_modules: package.json pnpm-lock.yaml ## Ensure Node.js dependencies are ins
 .PHONY: fmt
 fmt: node_modules ## Check code formatting
 	+rustup run stable cargo fmt --all -- --check
-	@if command -v forge >/dev/null 2>&1; then \
-		cd crates/openhttpa-contract && forge fmt --check; \
-	fi
 	pnpm run fmt:check
 
 .PHONY: format
 format: node_modules ## Apply code formatting
 	+rustup run stable cargo fmt --all
-	@if command -v forge >/dev/null 2>&1; then \
-		cd crates/openhttpa-contract && forge fmt; \
-	fi
 	pnpm run fmt
 
 # Audit dependencies for vulnerabilities and licenses
@@ -408,7 +408,7 @@ formal: ## Run formal verification models (ProVerif)
 		eval $$(opam env) || true; \
 	fi; \
 	if command -v proverif >/dev/null 2>&1; then \
-		proverif formal/handshake.pv; \
+		formal/check.sh; \
 	else \
 		echo "Error: proverif not found. Please install it via opam."; \
 		exit 1; \
@@ -553,12 +553,12 @@ example-attestation: ## Run the remote attestation config example
 
 .PHONY: example-oblivious
 example-oblivious: ## Run the full oblivious client example
-	+cargo run --example full_oblivious_client -p openhttpa-client
+	+cargo run --example full_oblivious_client -p openhttpa-client --features mock
 
 # Individual Rust examples (crates)
 .PHONY: example-gpu
 example-gpu: ## Run the NVIDIA GPU attestation example
-	+cargo run --example nvidia_gpu_attestation -p openhttpa-client --features nvidia_gpu
+	+cargo run --example nvidia_gpu_attestation -p openhttpa-client --features mock,nvidia_gpu
 
 .PHONY: example-hub
 example-hub: ## Run the attestation hub server example (timeout 5s)
@@ -571,7 +571,7 @@ example-federation: ## Run the autonomous cross-vendor federation demo
 
 .PHONY: example-orchestration
 example-orchestration: ## Run the agent orchestration example
-	+cargo run --example orchestration -p openhttpa-a2a
+	+cargo run --example orchestration -p openhttpa-a2a --features openhttpa-client/mock
 
 .PHONY: example-oracle
 example-oracle: ## Run the Web3 Oracle integration tests
@@ -588,18 +588,6 @@ example-llm: ## Run verified AI chat example
 .PHONY: example-crypto
 example-crypto: ## Run crypto test vector generation example
 	+cargo run --example gen_vectors -p openhttpa-crypto
-
-.PHONY: build-contracts
-build-contracts: ## Build Solidity contracts
-	@if command -v forge >/dev/null 2>&1; then \
-		cd crates/openhttpa-contract && forge build; \
-	fi
-
-.PHONY: test-contracts
-test-contracts: ## Run Solidity contract tests
-	@if command -v forge >/dev/null 2>&1; then \
-		cd crates/openhttpa-contract && forge test; \
-	fi
 
 ## -- Bindings --
 
@@ -727,7 +715,7 @@ formal-verify: formal-pv formal-tamarin ## Run all formal proofs
 .PHONY: formal-pv
 formal-pv: ## Run ProVerif symbolic analysis
 	@echo "Running ProVerif... (If not found, try: eval \$$(opam env))"
-	proverif formal/handshake.pv
+	formal/check.sh
 
 # Run Tamarin temporal logic analysis (CLI mode)
 .PHONY: formal-tamarin

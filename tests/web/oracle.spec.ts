@@ -17,6 +17,9 @@ async function assertNoProtocolErrors(page: Page) {
   }
 }
 
+// The backend's own health endpoint, as the backend reaches it.
+const HEALTH_URL = process.env.ORACLE_TEST_URL ?? 'http://127.0.0.1:8080/health';
+
 test.describe('Confidential Oracle Bridge E2E', () => {
   test.beforeEach(async ({ page, request }) => {
     await request.post('/api/reset');
@@ -28,7 +31,7 @@ test.describe('Confidential Oracle Bridge E2E', () => {
     await expect(section).toBeVisible();
     await expect(section.locator('h2')).toHaveText(/Confidential Oracle Bridge/i);
     await expect(page.locator('#oracle-url')).toBeVisible();
-    await expect(page.getByRole('button', { name: /fetch & prove/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /fetch and sign/i })).toBeVisible();
   });
 
   test('Successful Oracle Fetch and Proof', async ({ page }) => {
@@ -38,10 +41,10 @@ test.describe('Confidential Oracle Bridge E2E', () => {
 
     // 2. Use a local URL for reliability in CI/Docker environments
     const urlInput = page.locator('#oracle-url');
-    await urlInput.fill('http://127.0.0.1:8080/health');
+    await urlInput.fill(HEALTH_URL);
 
     // 3. Perform Oracle Fetch
-    await page.getByRole('button', { name: /fetch & prove/i }).click();
+    await page.getByRole('button', { name: /fetch and sign/i }).click();
 
     // 4. Verify Response and UI Status
     const output = page.locator('#oracle-output');
@@ -50,17 +53,15 @@ test.describe('Confidential Oracle Bridge E2E', () => {
 
     // Verify TEE verification status
     const teeStatus = page.locator('#oracle-tee-status');
-    await expect(teeStatus).toContainText(/Verified/i);
+    await expect(teeStatus).toContainText(/quote over this response/i);
 
     // Verify Bridge status
-    const bridgeStatus = page.locator('#oracle-bridge-status');
-    await expect(bridgeStatus).toContainText(/Ready for Bitcoin\/EVM/i);
 
     // 4. Check Protocol Log for binding proof
     const log = page.locator('#plog');
     await expect(log).toContainText(/POST \/api\/oracle\/fetch/i);
-    await expect(log).toContainText(/Oracle fetch and proof complete/i);
-    await expect(log).toContainText(/Transcript bound to TEE quote/i);
+    await expect(log).toContainText(/Oracle fetch complete/i);
+    await expect(log).toContainText(/response bound to this session/i);
 
     await assertNoProtocolErrors(page);
   });
@@ -68,10 +69,10 @@ test.describe('Confidential Oracle Bridge E2E', () => {
   test('Successful Auto-Handshake and Oracle Fetch', async ({ page }) => {
     // 1. DO NOT run manual handshake. Go straight to fetch.
     const urlInput = page.locator('#oracle-url');
-    await urlInput.fill('http://127.0.0.1:8080/health');
+    await urlInput.fill(HEALTH_URL);
 
     // 2. Perform Oracle Fetch (should trigger ensureSession autonomously)
-    await page.getByRole('button', { name: /fetch & prove/i }).click();
+    await page.getByRole('button', { name: /fetch and sign/i }).click();
 
     // 3. Verify Log shows auto-handshake
     const log = page.locator('#plog');
@@ -86,67 +87,6 @@ test.describe('Confidential Oracle Bridge E2E', () => {
     await assertNoProtocolErrors(page);
   });
 
-  test('GPU toggle is gated based on backend capabilities', async ({ page }) => {
-    // Initial state: disabled
-    const toggle = page.locator('#oracle-gpu-toggle');
-    await expect(toggle).toBeDisabled();
-
-    // 1. Trigger handshake with GPU hardware (Mocking srv response)
-    await page.evaluate(() => {
-      (window as any).fillSessionProof({
-        session: {
-          base_id: 'test-atb-id',
-          cipher_suite: 'X25519_ML_KEM768_AES256GCM_SHA384',
-          version: 'openhttpa',
-          post_quantum: true,
-          master_secret_len: 48,
-          client_write_key_len: 32,
-          server_write_key_len: 32,
-          client_write_iv_len: 12,
-          server_write_iv_len: 12,
-          quote_type: 'nvidia_gpu', // GPU reported
-          quote_count: 2,
-          expires_in_secs: 3600,
-        },
-        transcript_hash: '00'.repeat(48),
-        attest_request: [],
-        attest_response: [],
-      });
-    });
-
-    // Toggle should now be enabled and checked
-    await expect(toggle).toBeEnabled();
-    await expect(toggle).toBeChecked();
-
-    // 2. Trigger handshake with NO GPU hardware
-    await page.evaluate(() => {
-      (window as any).fillSessionProof({
-        session: {
-          base_id: 'test-atb-id-2',
-          cipher_suite: 'X25519_ML_KEM768_AES256GCM_SHA384',
-          version: 'openhttpa',
-          post_quantum: true,
-          master_secret_len: 48,
-          client_write_key_len: 32,
-          server_write_key_len: 32,
-          client_write_iv_len: 12,
-          server_write_iv_len: 12,
-          quote_type: 'tdx', // No GPU
-          quote_count: 1,
-          expires_in_secs: 3600,
-        },
-        transcript_hash: '00'.repeat(48),
-        attest_request: [],
-        attest_response: [],
-      });
-    });
-
-    // Toggle should be disabled and unchecked
-    await expect(toggle).toBeDisabled();
-    await expect(toggle).not.toBeChecked();
-    await expect(page.locator('#oracle-gpu-hint')).toBeVisible();
-  });
-
   test('Real-World HTTPS Connectivity (Coingecko)', async ({ page }) => {
     // 1. Establish session
     await page.locator('#btn-wasm').click();
@@ -159,7 +99,7 @@ test.describe('Confidential Oracle Bridge E2E', () => {
     );
 
     // 3. Perform Oracle Fetch
-    await page.getByRole('button', { name: /fetch & prove/i }).click();
+    await page.getByRole('button', { name: /fetch and sign/i }).click();
 
     // 4. Verify Success (Coingecko should return bitcoin price)
     const output = page.locator('#oracle-output');
@@ -168,7 +108,7 @@ test.describe('Confidential Oracle Bridge E2E', () => {
 
     // Verify Log shows success
     const log = page.locator('#plog');
-    await expect(log).toContainText(/✓ Oracle fetch and proof complete/i);
+    await expect(log).toContainText(/✓ Oracle fetch complete/i);
 
     await assertNoProtocolErrors(page);
   });
@@ -193,7 +133,7 @@ test.describe('Confidential Oracle Bridge E2E', () => {
 
     // 3. Attempt fetch
     page.on('console', (msg) => console.log(`[Browser Console] ${msg.type()}: ${msg.text()}`));
-    await page.getByRole('button', { name: /fetch & prove/i }).click();
+    await page.getByRole('button', { name: /fetch and sign/i }).click();
 
     // 4. Verify UI shows error
     const log = page.locator('#plog');

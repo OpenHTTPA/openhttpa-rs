@@ -1,5 +1,5 @@
 # Stage 1: Build everything (C library + Caddy)
-FROM golang:1.22-bookworm AS builder
+FROM golang:1.26-bookworm AS builder
 
 # Install Rust
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y

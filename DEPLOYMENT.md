@@ -6,12 +6,11 @@ This guide explains how to deploy the `OpenHTTPA` protocol stack to high-securit
 
 The most intuitive way to configure attestation is via environment variables. This allows the same container image to be deployed across different security tiers.
 
-| Variable                  | Description                        | Example                                   |
-| :------------------------ | :--------------------------------- | :---------------------------------------- |
-| `OPENHTTPA_ITA_API_KEY`   | Intel Trust Authority API Key      | `your-intel-ita-key`                      |
-| `OPENHTTPA_ITA_ENDPOINT`  | ITA REST Endpoint                  | `https://portal.trustauthority.intel.com` |
-| `OPENHTTPA_NRAS_ENDPOINT` | NVIDIA NRAS Endpoint               | `https://nras.nvidia.com/v1`              |
-| `OPENHTTPA_ALLOW_DEBUG`   | Accept debug TEE quotes (Dev only) | `true`                                    |
+| Variable                 | Description                        | Example                                   |
+| :----------------------- | :--------------------------------- | :---------------------------------------- |
+| `OPENHTTPA_ITA_API_KEY`  | Intel Trust Authority API Key      | `your-intel-ita-key`                      |
+| `OPENHTTPA_ITA_ENDPOINT` | ITA REST Endpoint                  | `https://portal.trustauthority.intel.com` |
+| `OPENHTTPA_ALLOW_DEBUG`  | Accept debug TEE quotes (Dev only) | `true`                                    |
 
 > ⚠️ **`OPENHTTPA_ALLOW_DEBUG=true` — NEVER set in production.**
 >
@@ -43,35 +42,75 @@ You have two choices for verifying Azure host quotes:
 Ensure your application is configured to use the `ItaVerifier`:
 
 ```rust
-let ita_verifier = Arc::new(ItaVerifier::new(
+let policy = TokenPolicy {
+    measurements: vec![hex::decode(env::var("OPENHTTPA_EXPECTED_MRTD")?)?],
+    ..TokenPolicy::default()
+};
+let ita_verifier = Arc::new(ItaVerifier::try_new(
     env::var("OPENHTTPA_ITA_API_KEY")?,
-    env::var("OPENHTTPA_ITA_ENDPOINT").unwrap_or_else(|_| "https://portal.trustauthority.intel.com".to_owned())
-));
+    "https://api.trustauthority.intel.com", // or https://api.eu.trustauthority.intel.com
+    policy,
+)?);
 ```
+
+The policy lists the measurements you trust. A token that only says "this is genuine hardware" is not
+enough, because anyone can rent such hardware.
+
+---
+
+## Which model is loaded
+
+A quote covers the software a guest booted, not the weights it loads later. On Intel TDX with Linux 6.16 or
+later, the server can add them ([ADR-010](docs/adr/ADR-010-model-measurement.md)):
+
+```rust
+// Server, as root, before loading the model. Load exactly these files.
+openhttpa_tee::tdx::measure_model(Path::new("/run/model"))?;
+
+// Client. The digest comes from `openhttpa_tee::model::model_digest` on your own copy.
+let policy = TdxPolicy::cloud_host(vec![mrtd]).with_model(rtmr1, rtmr2, &model_digest);
+```
+
+- Copy the weights into memory (tmpfs) or onto storage with integrity protection first. The host can change
+  an ordinary disk after the measurement.
+- Protect the root file system with dm-verity or a unified kernel image. On stock cloud images no register
+  covers it, so the host could replace your server.
+- A guest serves one model until it restarts.
 
 ---
 
 ## NVIDIA H100 / Hopper GPU Setup
 
-H100 instances provide hardware-level isolation for GPU kernels.
+A GPU quote proves that a genuine NVIDIA GPU, with approved firmware and driver, signed the session. It says nothing about the software on the host, so OpenHTTPA only accepts it next to a CPU TEE quote.
+
+It does not prove that the GPU sits in the same machine as the CPU TEE. The driver inside the attested guest sets up the encrypted link to the GPU, so pin the guest's measurements (`MRTD` and `RTMR`s on TDX) and make sure they cover your driver setup.
 
 ### 1. Prerequisites
 
-- **NVIDIA Drivers**: Ensure the Hopper-compatible drivers are installed.
-- **Confidential Computing Mode**: Enable CC mode on the GPU:
-  ```bash
-  nvidia-smi -conf-compute 1
-  ```
+- An NVIDIA GPU in confidential computing mode: `nvidia-smi conf-compute -f` prints `CC status: ON`.
+- A driver with `libnvidia-ml.so.1`. Tested with driver 580.196.07 on a GCP `a3-highgpu-1g` TDX guest running Ubuntu 24.04.
+- The `nvidia-persistenced` service with `--uvm-persistence-mode`, as Google's guide describes.
+- Outbound HTTPS from the verifying side to `nras.attestation.nvidia.com`.
 
-### 2. Remote Verification (NRAS)
+### 2. Attesting
 
-NVIDIA NRAS verifies the GPU's state and RIM (Reference Integrity Manifest).
+Build `openhttpa-tee` with `nvidia_gpu` and your CPU TEE's feature. `detect_all_providers` returns the CPU TEE followed by the GPUs. A quote covers every GPU in the machine.
+
+### 3. Verifying
 
 ```rust
-let nras_verifier = Arc::new(NvidiaRemoteVerifier::new(
-    env::var("OPENHTTPA_NRAS_ENDPOINT").unwrap_or_else(|_| "https://nras.nvidia.com/v1".to_owned())
-));
+let mut verifier = CompositeVerifier::new();
+verifier.add_verifier(&QuoteType::Tdx, Box::new(tdx_verifier));
+verifier.add_verifier(&QuoteType::NvidiaGpu, Box::new(NvidiaRemoteVerifier::new()));
+
+let client = OpenHttpaClient::builder()
+    .verifier(Arc::new(verifier))
+    .required_server_quote_types([QuoteType::Tdx, QuoteType::NvidiaGpu]);
 ```
+
+Without `required_server_quote_types`, a server that leaves out its GPU quote is still accepted on its CPU quote. Servers use `with_required_client_quote_types` for the same check on clients.
+
+`NvidiaRemoteVerifier` (feature `nvidia_nras`) asks NVIDIA's service on every handshake, so handshakes fail while that service is unreachable.
 
 ---
 
@@ -125,7 +164,6 @@ To deploy a high-fidelity "Host + GPU" attested server:
    ```bash
    export OPENHTTPA_ITA_API_KEY="your-key"
    export OPENHTTPA_ITA_ENDPOINT="https://portal.trustauthority.intel.com"
-   export OPENHTTPA_NRAS_ENDPOINT="https://nras.nvidia.com/v1"
    ```
 
 2. **Run Server**:
@@ -185,7 +223,7 @@ make build-caddy
 
 ### 2. Nginx Integration (Advanced)
 
-The Nginx module is implemented in Rust via `ngx-rust` and provides high-performance FFI-based interception.
+The Nginx module is implemented in Rust via `ngx-rust`. `openhttpa;` in a `location` answers the attestation handshake there. It does not decrypt trusted requests: pass those to a backend that uses `openhttpa-server`, or use the Caddy module.
 
 #### Deployment
 

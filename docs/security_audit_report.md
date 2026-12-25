@@ -1,7 +1,7 @@
 # Security Audit Report — OpenHTTPA v0.1.x
 
 > **Status**: Production-Hardened (2026-11-25 Formal Audit Completed)  
-> **Last Updated**: 2026-11-25  
+> **Last Updated**: 2026-12-24  
 > **Scope**: Full codebase, formal verification models, cryptographic primitives, FFI bindings, proxy modules, CI/CD, supply chain, and protocol specification
 
 ## Overview
@@ -52,6 +52,40 @@ all quotes passed unconditionally — a silent mutual-attestation bypass.
 verifier is available.  
 **Regression Test**: `client_quotes_without_verifier_rejected`
 
+### Audit of 2026-12-24: negotiation, confidential AI and demo
+
+Reviewed by hand: handshake and records, the LLM, MCP, oracle and agent crates, the demo, and the claims
+in the documentation. Not a review by an independent third party.
+
+| ID     | Severity | Finding                                                                                         | Status   |
+| ------ | -------- | ----------------------------------------------------------------------------------------------- | -------- |
+| AUD-18 | High     | The transcript left out the client's offer, so a client with several suites could be downgraded | ✅ Fixed |
+| AUD-19 | High     | Stream and WebSocket frame lengths revealed token lengths                                       | ✅ Fixed |
+| AUD-20 | High     | One V-AI proof matched several conversations; `require_provenance` did not exist                | ✅ Fixed |
+| AUD-21 | Medium   | `chat_stream` hid unreadable events and server errors                                           | ✅ Fixed |
+| AUD-22 | Medium   | The MCP client did not check which request a response answered                                  | ✅ Fixed |
+| AUD-23 | High     | Oracle: DNS rebinding, and Azure's platform endpoint was reachable                              | ✅ Fixed |
+| AUD-24 | High     | Demo: script injection between visitors, secrets in logs, made-up evidence                      | ✅ Fixed |
+| AUD-25 | Medium   | An inference engine without a model answered with fixed text                                    | ✅ Fixed |
+| AUD-26 | Medium   | Documents claimed Tamarin proofs that do not exist, and that quotes always cover model weights  | ✅ Fixed |
+
+| AUD-27 | High | The evidence did not name the model that a server loaded | ✅ Fixed on TDX |
+| AUD-28 | High | The agent server always returned a simulated quote labelled `tdx` | ✅ Fixed |
+| AUD-29 | Medium | The number and timing of frames showed the number and timing of tokens | ✅ Fixed |
+| AUD-30 | Medium | The Java and .NET bindings could not be built or tested as documented | ✅ Fixed |
+
+AUD-18, AUD-19 and AUD-29 change the wire format ([ADR-009](adr/ADR-009-offer-binding-and-padding.md)).
+Details are in the [changelog](../CHANGELOG.md). What remains:
+
+- **AUD-27** ([ADR-010](adr/ADR-010-model-measurement.md)) covers Intel TDX. There is no equivalent for
+  SEV-SNP or a vTPM yet. The operator has to keep the weights and the root file system out of the host's reach.
+- **AUD-29** leaves visible when a reply starts, how many seconds it takes, the volume of bulk data, and when a
+  browser sends a WebSocket message.
+
+AUD-27 and AUD-28 were tested on 2026-12-24 on Google Cloud, on a TDX guest with an NVIDIA H100 in confidential
+mode. The client accepted the measured model and refused another one. The agent server returned genuine TDX and
+GPU quotes. All eight tests in `tests/integration/tests/{tee,gpu}_hardware.rs` passed.
+
 ## Open Findings
 
 > [!NOTE]
@@ -61,12 +95,11 @@ verifier is available.
 ### CRYPTO-C03 — FIPS 140-3 Certification Status (P2)
 
 **Component**: Documentation  
-**Status**: 🔶 IN PROGRESS  
-**Description**: FIPS compliance claims reference `aws-lc-rs` FIPS features but no CMVP
-certificate number is cited. ML-KEM-768 and ML-DSA-65 are NIST-standardized (FIPS 203/204)
-but `liboqs` has no CMVP certificate.  
-**Action**: Distinguish between "NIST-standardized algorithms" and "FIPS-validated module"
-in all documentation.
+**Status**: ✅ FIXED (documentation). `OpenHTTPA` is still not FIPS 140-3 validated.  
+**Description**: Documents mixed up NIST-standardized algorithms and FIPS-validated modules. The FIPS report
+also claimed Level 3, self-tests and an integrity check that do not exist.  
+**Fix**: The [FIPS status](nist/OPENHTTPA-FIPS-Compliance-Capability.md) lists which algorithms run in the
+validated AWS-LC module and which don't. The README and the demo say the same.
 
 ### PROTO-H01 — Cipher Suite Negotiation Order (P1)
 

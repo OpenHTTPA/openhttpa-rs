@@ -22,9 +22,11 @@ pub struct OpenHttpaClientBuilder {
     transport: Option<Arc<dyn AttestTransport>>,
     tee_config: Option<TeeConfig>,
     strict_attestation: bool,
+    required_server_quote_types: Vec<openhttpa_proto::QuoteType>,
     require_preflight: bool,
     oblivious_config: Option<ObliviousConfig>,
     server_identity_pub: Option<Vec<u8>>,
+    cipher_suite: openhttpa_proto::CipherSuite,
     /// Maximum bytes to buffer for a non-streaming response body.
     /// Defaults to [`DEFAULT_MAX_RESPONSE_SIZE`].
     max_response_size: Option<usize>,
@@ -41,9 +43,11 @@ impl Default for OpenHttpaClientBuilder {
             // Fail closed by default: refuse unattested servers unless the
             // caller explicitly opts out via `.strict_attestation(false)`.
             strict_attestation: true,
+            required_server_quote_types: Vec::new(),
             require_preflight: false,
             oblivious_config: None,
             server_identity_pub: None,
+            cipher_suite: openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384,
             max_response_size: None,
         }
     }
@@ -115,6 +119,20 @@ impl OpenHttpaClientBuilder {
         self
     }
 
+    /// Require exactly one server quote of each of these types, and no others.
+    ///
+    /// Set this whenever the server attests with more than one TEE, for example
+    /// `[QuoteType::Tdx, QuoteType::NvidiaGpu]`. Without it, a server that leaves
+    /// out its GPU quote is still accepted on its CPU quote.
+    #[must_use]
+    pub fn required_server_quote_types(
+        mut self,
+        types: impl IntoIterator<Item = openhttpa_proto::QuoteType>,
+    ) -> Self {
+        self.required_server_quote_types = types.into_iter().collect();
+        self
+    }
+
     #[must_use]
     pub const fn strict_attestation(mut self, s: bool) -> Self {
         self.strict_attestation = s;
@@ -143,6 +161,20 @@ impl OpenHttpaClientBuilder {
             server_public_key,
             key_id,
         });
+        self
+    }
+
+    /// Cipher suite to offer in `AtHS`; the handshake fails if the server does
+    /// not support it. Defaults to `X25519_ML_KEM768_AES256GCM_SHA384`; choose
+    /// `P384_ML_KEM1024_AES256GCM_SHA384` for the larger parameter sets.
+    ///
+    /// A suite outside [`CipherSuite::preferred_list`] makes every handshake
+    /// fail before anything is sent.
+    ///
+    /// [`CipherSuite::preferred_list`]: openhttpa_proto::CipherSuite::preferred_list
+    #[must_use]
+    pub const fn cipher_suite(mut self, suite: openhttpa_proto::CipherSuite) -> Self {
+        self.cipher_suite = suite;
         self
     }
 
@@ -244,16 +276,18 @@ impl OpenHttpaClientBuilder {
             transport
         };
 
-        Ok(OpenHttpaClient::new(
-            uri,
+        Ok(OpenHttpaClient {
+            server_uri: uri,
             tee_provider,
             verifier,
-            Some(transport),
-            self.strict_attestation,
-            self.require_preflight,
-            self.server_identity_pub,
-            self.max_response_size.unwrap_or(DEFAULT_MAX_RESPONSE_SIZE),
-        ))
+            transport: Some(transport),
+            strict_attestation: self.strict_attestation,
+            required_server_quote_types: self.required_server_quote_types,
+            require_preflight: self.require_preflight,
+            server_identity_pub: self.server_identity_pub,
+            cipher_suite: self.cipher_suite,
+            max_response_size: self.max_response_size.unwrap_or(DEFAULT_MAX_RESPONSE_SIZE),
+        })
     }
 }
 

@@ -51,7 +51,7 @@ Axum extractor that retrieves the session from the state's `AtbRegistry` using t
 - **`inner(&self) -> &AttestSession`**: Accesses the underlying `AttestSession`.
 - **`transcript_hash(&self) -> Result<[u8; 48], StatusCode>`**: Fetches the handshake transcript hash.
 - **`seal<T: serde::Serialize>(&self, value: &T) -> Result<Response, Response>`**: Encrypts and serializes a value into a hex-encoded JSON body response (`{"ciphertext": "..."}`) bound to the session.
-- **`seal_stream<St, T>(self, stream: St) -> Response`**: Wraps a stream of serializable data into an authenticated, chunk-encrypted stream (`application/x-openhttpa-stream`).
+- **`seal_stream<St, T>(self, stream: St) -> Response`**: Encrypts a stream of values, one JSON value per line (`application/x-openhttpa-stream`). Frames leave at fixed intervals and don't show where a value ends ([ADR-009](../../docs/adr/ADR-009-offer-binding-and-padding.md)).
 
 ### `EncryptedJson<T>` (Struct)
 
@@ -60,11 +60,11 @@ Axum extractor that decrypts and parses JSON request bodies.
 - Validates the `Attest-Ticket` header.
 - Verifies the AHL signature against the header MAC key.
 - Decrypts the body payload using AES-256-GCM and deserializes into type `T`.
-- Rolls back strict-monotonic nonces if decryption or validation fails.
+- Commits the request number only after the request was authenticated and decrypted.
 
 ### `EncryptedStream` (Struct)
 
-Axum extractor that yields decrypted chunks from a streaming request.
+Axum extractor that yields decrypted chunks from a streaming request. Checks the `Attest-Ticket` first.
 
 Unfolds and decrypts framed streaming payloads sequentially using AES-256-GCM.
 
@@ -74,15 +74,15 @@ Each frame in a streaming request or response uses the following wire layout:
 
 ```
 +------------------+------------------+-------------------------------+
-| Length (4 bytes) | Counter (8 bytes) | Ciphertext (Length bytes)    |
-| big-endian u32   | big-endian u64    | AES-256-GCM output + 16B tag |
+| Last + length (4) | Counter (8 bytes) | Ciphertext (Length bytes)    |
+| big-endian u32    | big-endian u64    | AES-256-GCM output + 16B tag |
 +------------------+------------------+-------------------------------+
 ```
 
-- **Length**: Number of bytes in `Ciphertext` (includes the 16-byte GCM authentication tag).
+- **Last + length**: The highest bit marks the last frame. The other 31 bits are the number of bytes in `Ciphertext`, including the 16-byte tag.
 - **Counter**: Monotonic counter value used for nonce construction via `write_iv XOR counter`.
-- **Ciphertext**: AEAD-encrypted plaintext including the authentication tag.
-- **AAD**: `SHA-384(prev_ciphertext_frame)` chained with the session base AAD (`"openhttpa:" + base_id`). Provides chain authentication: modifying any prior frame invalidates all subsequent frames.
+- **Ciphertext**: AEAD-encrypted plaintext, padded to a multiple of 2048 bytes, including the authentication tag.
+- **AAD**: `"openhttpa:" + base_id + request number + chain + last`, see [ADR-008](../../docs/adr/ADR-008-bound-responses-and-streams.md). Changing, dropping or cutting off frames is an error.
 - **Content-Type**: `application/x-openhttpa-stream`
 
 The frame format is identical for `EncryptedStream` (server-side decode) and
@@ -140,7 +140,7 @@ An in-memory Bloom filter replay guard for 0-RTT nonces.
 
 ### `Rtt0ResumptionLayer` & `Rtt0ResumptionMiddleware` (Structs)
 
-Intercepts `Attest-Ticket-Resumption` headers, unseals the session state via the `TicketEngine`, validates the 0-RTT nonce against the `DistributedReplayGuard` atomically, and registers the session.
+Intercepts `Attest-Ticket-Resumption` headers, unseals the session state via the `TicketEngine`, checks the request's ticket MAC, then uses up the ticket in the `DistributedReplayGuard` atomically, and registers the session.
 
 ---
 
@@ -165,7 +165,7 @@ Implements per-IP sliding-window rate limiting.
 Source file: [replay_guard_fs.rs](file:///home/ub/tmp/openhttpa-rs/crates/openhttpa-server/src/replay_guard_fs.rs)
 A persistent, file-backed wrapper around the sliding-window `ReplayGuard`.
 
-- **`new(path: PathBuf) -> Self`**: Restores state if the file exists.
+- **`new(path: PathBuf) -> io::Result<Self>`**: Restores state if the file exists. A damaged file is an error, because an empty guard would accept every old nonce again.
 - **`check(&self, nonce: u64) -> Result<(), ReplayError>`**: Performs a validation check.
 - **`accept(&self, nonce: u64) -> io::Result<()>`**: Commits a nonce and writes state atomically (`write` to `.tmp` followed by `rename`) with Unix mode `0600`.
 
@@ -207,7 +207,7 @@ pub trait AttestWsHandler: Send + Sync + 'static {
 ### Core Functions
 
 - **`async fn attested_ws_upgrade<H: AttestWsHandler>(...) -> Response`**:
-  Axum handler that validates the `Attest-Base-ID` header, extracts the session, derives per-channel keys, and upgrades the HTTP socket.
+  Axum handler that checks the `Attest-Ticket` (from the headers or the subprotocols a browser offers), derives keys for this connection from its request number, and upgrades the HTTP socket. A ticket opens one connection.
 
 ### `AttestWsSession` (Struct)
 
@@ -215,7 +215,7 @@ Encapsulates an active, encrypted WebSocket stream.
 
 - **`async fn send_text(&mut self, text: &str) -> Result<(), WsError>`**: Seals and sends a text frame.
 - **`async fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError>`**: Seals and sends a binary frame.
-- **`async fn recv(&mut self) -> Option<Result<WsPayload, WsError>>`**: Decrypts and validates incoming frames. Enforces strict monotonic counters on incoming nonces to prevent replay/reordering.
+- **`async fn recv(&mut self) -> Option<Result<WsPayload, WsError>>`**: Decrypts and validates incoming frames. Requires consecutive counters, so a dropped, repeated or reordered frame is an error.
 - **`async fn send_ping(&mut self, payload: Vec<u8>) -> Result<(), WsError>`**: Sends unencrypted ping.
 - **`async fn close(&mut self) -> Result<(), WsError>`**: Closes the socket gracefully.
 - **`const fn algorithm(&self) -> AeadAlgorithm`**: AEAD algorithm in use.

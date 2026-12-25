@@ -139,12 +139,10 @@ Using the ProVerif tool, the following security lemmas have been mathematically 
 - **Lemma-02 (Mutual Authentication)**: Successful completion of the AtHS phase guarantees that both parties have agreed on the identity and measurement of the peer TEE.
 - **Lemma-03 (AHL Integrity)**: Any unauthorized modification of the Attested Header List (AHL) is detected with $1 - 2^{-384}$ probability.
 
-### 6.2 Tamarin Prover Results (Temporal Model)
+### 6.2 Tamarin Model
 
-Tamarin was utilized to verify temporal properties, specifically:
-
-- **Perfect Forward Secrecy (PFS)**: Compromise of a TEE's long-term identity key does not reveal the contents of past established `OpenHTTPA` sessions.
-- **Resistance to KCI**: The protocol is resistant to Key Compromise Impersonation (KCI) attacks.
+A separate model of the handshake proves session key secrecy, forward secrecy, authentication of both
+sides and injective agreement. See [`formal/TAMARIN.md`](../../formal/TAMARIN.md).
 
 ## 7. Side-Channel Resistance and Hardening
 
@@ -156,13 +154,11 @@ NIST compliance requires implementations to mitigate side-channel leaks, particu
 2.  **Cache-Line Isolation**: Implementations SHOULD use software techniques (e.g., bit-slicing) or hardware features (e.g., cache partitioning) to mitigate cache-timing attacks between enclaves and the host OS.
 3.  **Memory Zeroization**: Secret material MUST be zeroized (e.g., via `Zeroize` trait in Rust) immediately after use to prevent leakage via enclave memory dumps or unintended persistence.
 
-## 8. FIPS 140-3 Compliance Strategy
+## 8. FIPS 140-3 Status
 
-Implementations of `OpenHTTPA` should target FIPS 140-3 Level 3 compliance by:
-
-1.  **Enclave Isolation**: Ensuring all cryptographic operations and key material are resident only in hardware-protected memory.
-2.  **Non-Deterministic Entropy**: Using NIST SP 800-90B compliant hardware random number generators (TRNGs).
-3.  **Strict State Machine**: Enforcing a zero-warning policy on state transitions to prevent bypass attacks.
+`OpenHTTPA` is not FIPS 140-3 validated. AES-GCM, ECDH and random numbers come from the AWS-LC FIPS module. Hashes,
+HKDF, ML-KEM and ML-DSA run outside any validated module. See
+[OPENHTTPA-FIPS-2026-001](OPENHTTPA-FIPS-Compliance-Capability.md).
 
 ## 10. High-Assurance Oracle Extensions (Web3 Bridge)
 
@@ -174,7 +170,7 @@ The extension enforces strict transcript binding by injecting a mathematically s
 
 ### 10.2 ZK-Integrated Data Verification
 
-For maximum assurance on-chain, the extension supports the generation of RISC Zero ZK-STARK proofs. These proofs allow a public blockchain verifier (e.g., an EVM contract) to confirm that:
+The design calls for RISC Zero ZK-STARK proofs that let a public blockchain verifier (e.g., an EVM contract) confirm the following. This is not implemented: the current guest does not verify the TEE quote, so its proofs are rejected, and the EVM contract rejects every payload.
 
 1.  The data was fetched via a valid `OpenHTTPA` session.
 2.  The data transformation (e.g., price aggregation) was performed correctly inside the TEE.

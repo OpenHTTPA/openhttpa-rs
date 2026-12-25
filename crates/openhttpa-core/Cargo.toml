@@ -41,8 +41,9 @@ tokio           = { workspace = true }
 zeroize         = { workspace = true }
 rand            = { workspace = true }
 sha2            = "0.11"
+hmac            = { workspace = true }
 
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 proptest = { workspace = true }

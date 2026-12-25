@@ -4,6 +4,12 @@
 
 [advisories]
 ignore = [
+    # VV-10 (2026-12-09) triage of advisories without a semver-compatible fix. Each is
+    # reachable only through a transitive major version and does not apply as used here.
+    # Remove an entry as soon as the upstream crate moves to the patched major version.
+    "RUSTSEC-2026-0387", # crypto-bigint 0.5 (elliptic-curve 0.13 / alloy): timing; only public-data verification, no secret-key EC ops (aws-lc does those)
+    "RUSTSEC-2026-0620", # curve25519-dalek 4 (hpke 0.13): AVX-512 backend only; it needs nightly + unstable_avx512, never built on the pinned stable toolchain
+    "RUSTSEC-2026-0344", # ruzstd 0.7 (object -> addr2line -> risc0-zkvm guest build): decodes only toolchain-produced debug info, never untrusted input
     "RUSTSEC-2024-0388", # derivative: unmaintained, from ark-relations (risc0)
     "RUSTSEC-2024-0436", # paste: unmaintained, from ark-ff (risc0)
     "RUSTSEC-2025-0055", # tracing-subscriber: vulnerability (poisoning), from ark-relations (risc0)

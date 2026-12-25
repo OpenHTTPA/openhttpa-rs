@@ -17,61 +17,26 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
 
+#[allow(clippy::result_large_err)]
 async fn echo_handler(
     session: OpenHttpaSession,
     openhttpa_server::extractors::EncryptedJson(payload): openhttpa_server::extractors::EncryptedJson<serde_json::Value>,
-) -> Result<Response, StatusCode> {
-    println!("echo_handler: received request");
-
-    let session_inner = session.session;
-    println!("echo_handler: encrypting response");
-    let plaintext = serde_json::to_vec(&payload).unwrap();
-
-    let base_id = session_inner.state().id;
-    // Encrypt response
-    let res = session_inner
-        .with_keys_for_trs(|keys, counter| {
-            println!("echo_handler: inside with_keys_for_trs");
-            let mut nonce_bytes = [0u8; 12];
-            nonce_bytes.copy_from_slice(&keys.server_write_iv);
-            let count_bytes = counter.to_be_bytes();
-            for (i, b) in count_bytes.iter().enumerate() {
-                nonce_bytes[4 + i] ^= b;
-            }
-            let aead_nonce = openhttpa_crypto::aead::AeadNonce::from_slice(&nonce_bytes).unwrap();
-            let key = openhttpa_crypto::aead::AeadKey::new(
-                openhttpa_crypto::aead::AeadAlgorithm::Aes256Gcm,
-                &keys.server_write_key,
-            )
-            .unwrap();
-            let mut data = plaintext;
-            println!("echo_handler: sealing");
-            key.seal_in_place(&aead_nonce, &session.aad, &mut data)
-                .unwrap();
-            println!("echo_handler: sealed");
-            let resp_json = serde_json::json!({ "ciphertext": hex::encode(data) });
-            let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
-            let mut resp = Response::builder()
-                .status(200)
-                .header("Content-Type", "application/json")
-                .body(axum::body::Body::from(resp_bytes))
-                .unwrap();
-            resp.headers_mut().insert(
-                openhttpa_headers::HDR_ATTEST_BASE_ID.as_str(),
-                axum::http::HeaderValue::from_str(&base_id.to_string()).unwrap(),
-            );
-            println!("echo_handler: returning response");
-            Ok::<Response, ()>(resp)
-        })
-        .unwrap()
-        .unwrap();
-
-    println!("echo_handler: handler done");
-    Ok(res)
+) -> Result<Response, Response> {
+    session.seal(&payload)
 }
 
 #[tokio::test]
 async fn test_full_handshake_flow_e2e() {
+    full_handshake_flow(openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384).await;
+}
+
+#[tokio::test]
+async fn test_full_handshake_flow_p384_mlkem1024_e2e() {
+    full_handshake_flow(openhttpa_proto::CipherSuite::P384MlKem1024Aes256GcmSha384).await;
+}
+
+/// Preflight → AtHS → TrR against a default server, offering `suite`.
+async fn full_handshake_flow(suite: openhttpa_proto::CipherSuite) {
     let tee_provider = Arc::new(MockTeeProvider::default());
     let verifier = Arc::new(MockVerifier::default());
 
@@ -117,12 +82,16 @@ async fn test_full_handshake_flow_e2e() {
         .verifier(verifier.clone())
         .transport(transport)
         .require_preflight(true)
+        .cipher_suite(suite)
         .build();
 
     // 3. Perform Handshake
     let session = client.attest_handshake().await.expect("Handshake failed");
 
-    // The handshake succeeded and returned an AttestSession.
+    // Both ends must record the suite that actually ran.
+    assert_eq!(session.state().cipher_suite, suite);
+    let server_session = registry.get(&session.state().id).expect("server session");
+    assert_eq!(server_session.state().cipher_suite, suite);
 
     // 4. Perform Trusted Request
     println!("test: sending echo request");
@@ -138,79 +107,27 @@ async fn test_full_handshake_flow_e2e() {
     assert_eq!(echo_resp, expected_resp);
 }
 
+/// ADR-007 removed Encrypted Hello. The header has no meaning any more, so it
+/// must not stand in for the handshake fields it used to replace.
 #[tokio::test]
-async fn test_metadata_protection_e2e() {
-    let tee_provider = Arc::new(MockTeeProvider::default());
-    let verifier = Arc::new(MockVerifier::default());
-
-    let executor = Arc::new(openhttpa_core::handshake::AtHsExecutor::with_config(
-        vec![],
-        vec![openhttpa_proto::ProtocolVersion::V2],
-        false,
-        true,
-    ));
-
-    let hpke_pair = openhttpa_crypto::pqc::MlKemPair::generate().unwrap();
-    let hpke_pub = hpke_pair.public_encap_key().to_vec();
-
-    let builder = OpenHttpaServerBuilder::new()
-        .with_executor(executor)
-        .with_tee_provider(tee_provider.clone())
-        .with_verifier(verifier.clone())
-        .with_hpke_key(hpke_pair);
-
-    let _registry = builder.registry.clone();
-    let base_router = builder.build();
-
+async fn encrypted_hello_is_not_a_handshake() {
+    let app = OpenHttpaServerBuilder::new()
+        .with_tee_provider(Arc::new(MockTeeProvider::default()))
+        .with_verifier(Arc::new(MockVerifier::default()))
+        .build();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let uri = format!("http://{}/attest", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    tokio::spawn(async move {
-        axum::serve(listener, base_router).await.unwrap();
-    });
-
-    let server_uri = format!("http://{}/attest", addr);
-
-    // Craft a manual Encrypted Hello request
-    let payload = openhttpa_proto::EncryptedHelloPayload {
-        inner_headers: vec![],
-        is_cover_traffic: true,
-    };
-    let payload_bytes = serde_json::to_vec(&payload).unwrap();
-    let hpke_ct = openhttpa_crypto::hpke::HpkeClient::seal(&hpke_pub, &payload_bytes).unwrap();
-
-    let mut eh = hpke_ct.mlkem_ct;
-    eh.extend_from_slice(&hpke_ct.payload_ct);
-    eh.extend_from_slice(&hpke_ct.tag);
-
-    use openhttpa_proto::{AtbCreation, CipherSuite, ProtocolVersion};
-    let req_hdrs = openhttpa_headers::attest_headers::AtHsRequestHeaders {
-        cipher_suites: vec![CipherSuite::X25519MlKem768Aes256GcmSha384],
-        random: vec![0u8; 32],
-        versions: vec![ProtocolVersion::V2],
-        key_shares_json: b"{}".to_vec(),
-        date: "2026-04-27T00:00:00Z".to_owned(),
-        base_creation: AtbCreation::New,
-        direct_attestation: true,
-        allow_untrusted_requests: true,
-        client_quotes: vec![],
-        encrypted_hello: Some(eh),
-        challenge: None,
-        signatures: vec![],
-        ticket: None,
-        provenance: None,
-    };
-
-    let http_client = reqwest::Client::new();
-    let resp = http_client
-        .post(&server_uri)
-        .headers(req_hdrs.encode())
+    let response = reqwest::Client::new()
+        .post(uri)
+        .header("Attest-Encrypted-Hello", ":AAAA:")
         .send()
         .await
         .unwrap();
-
-    // Cover traffic returns 200 OK
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("bad AtHS headers"), "{body}");
 }
 
 struct RejectingVerifier;

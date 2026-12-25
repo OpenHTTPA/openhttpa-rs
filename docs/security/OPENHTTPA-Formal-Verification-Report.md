@@ -51,23 +51,15 @@ query i:host, j:host, t:transcript;
 3.  **Lemma-PV-03 (AHL Integrity)**: The adversary cannot modify the Attested Header List (AHL) without the change being detected by the HMAC-SHA-384 binder.
 4.  **Lemma-PV-04 (Oracle Transcript Binding)**: The formal model confirms that an Oracle quote bound to `transcript_hash_1` cannot be successfully verified in a session with `transcript_hash_2`. This prevents Oracle evidence from being "poached" or re-used across different secure channels.
 
-## 4. Tamarin Temporal Logic Verification
+## 4. Tamarin Model
 
-Tamarin was used to verify properties involving state and long-term key compromise.
+All six lemmas of the handshake model are verified: executability, session key secrecy, forward secrecy,
+authentication of both sides, and injective agreement (2026-12-24, Tamarin 1.12.0). See
+[`formal/TAMARIN.md`](../../formal/TAMARIN.md) for the results and for the checks that the lemmas can fail.
+Earlier versions of this report listed lemmas that the model does not contain.
 
-### 4.1 Temporal Properties
-
-- **PFS (Perfect Forward Secrecy)**: Verified that a session's confidentiality is maintained even if the TEE's long-term identity keys (AK) are compromised after the session concludes.
-- **KCI (Key Compromise Impersonation)**: Verified that compromising a client's key does not allow the adversary to impersonate a server to that client.
-
-### 4.2 Proof Results
-
-The Tamarin model successfully discharged all proof goals without counterexamples:
-
-- `Secrecy`: PROVED
-- `Injective_Agreement`: PROVED
-- `Forward_Secrecy`: PROVED
-- `AHL_Binding`: PROVED
+Forward secrecy against an attacker with a later quantum computer is proved in ProVerif only
+([`formal/PROVERIF.md`](../../formal/PROVERIF.md)).
 
 ## 5. Security Invariant Verification
 

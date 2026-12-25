@@ -56,7 +56,7 @@ informative:
     author:
       - org: The Linux Kernel Organization
   I-D.sandowicz-httpbis-httpa2:
-  I-D.ietf-tls-hybrid-design:
+  RFC9954:
   AMD-SEV:
     title: 'AMD SEV-SNP: Strengthening VM Isolation with Integrity Protection and More'
     author:
@@ -213,11 +213,10 @@ method (or a fallback `POST` with specific headers).
 
 The client sends its preferred cipher suites, versions, nonces, and public key shares.
 
-- `Attest-Versions`: Supported versions. (Omitted if `Attest-Encrypted-Hello` is used).
-- `Attest-Cipher-Suites`: Preferred hybrid suites (e.g., `X25519_ML_KEM768_AES256GCM_SHA384`). (Omitted if `Attest-Encrypted-Hello` is used).
+- `Attest-Versions`: Supported versions.
+- `Attest-Cipher-Suites`: Preferred hybrid suites (e.g., `X25519_ML_KEM768_AES256GCM_SHA384`).
 - `Attest-Random`: 32-byte client nonce.
 - `Attest-Key-Shares`: Structured list of ECDHE and ML-KEM public keys.
-- `Attest-Encrypted-Hello`: (Optional) ML-KEM HPKE-encapsulated metadata shielding cipher suites, protocol versions, and routing identifiers from network observers to provide cover-traffic metadata protection.
 - `Attest-Policies`: (Optional) A list of PaC (Policy-as-Code) constraints evaluated dynamically via Open Policy Agent (OPA) against the server's hardware provenance.
 
 ### AtHS Response
@@ -270,8 +269,13 @@ T = SHA-384( lp(client_random)            ; Attest-Random of the request, 32 oct
           || lp(mlkem_ciphertext)         ; 1088 octets
           || lp(server_mlkem_public)      ; 1184 octets
           || u16(cipher_suite_id)
-          || u8(version_id) )
+          || u8(version_id)
+          || SHA-384( lp(offered_suites) || lp(offered_versions) ) )
 ```
+
+`offered_suites` and `offered_versions` are the tokens of `Attest-Cipher-Suites` and `Attest-Versions`
+in the order the client sent them, joined with `,`. The server MUST include tokens it does not know.
+This way both ends notice if someone on the path removes a suite to force a weaker one.
 
 | Cipher suite                         | `cipher_suite_id` |
 | ------------------------------------ | ----------------- |
@@ -424,7 +428,7 @@ The 64-octet `D` is the `REPORT_DATA` operand of the CPU's report instruction it
 - **Guest policy**: `TD_ATTRIBUTES` (`168..176`) bit 0 (`DEBUG`) MUST be zero.
 - **Workload**: `MRTD` (`184..232`) measures the initial TD image (the virtual firmware);
   `RTMR[0..3]` (`376..568`) measure firmware configuration, boot loader and kernel, and the OS.
-  Verifiers pin `MRTD` and the `RTMR`s, the latter by replaying the event log.
+  Verifiers pin `MRTD` and the `RTMR`s, the latter directly or by replaying the event log.
 - **Identity key at rest**: TDX has no sealing-key derivation. The identity key is generated per
   boot (relying parties then pin measurements, not the key) or released by a key broker after
   attestation.
@@ -753,15 +757,56 @@ Trailers MUST use big-endian encoding for all numeric fields.
 
 Used in TrR (Phase 4) to authenticate the request.
 
-- `nonce`: 8 bytes (big-endian u64).
+- `nonce`: 8 bytes (big-endian u64), the request number. A server accepts it once per session.
 - `mac`: Variable length (based on cipher suite, e.g., 48 bytes for SHA-384).
+
+Every trusted request MUST carry a ticket, including streamed requests and WebSocket upgrades. A
+server MUST verify its `mac` before acting on the request.
 
 ### Attest-Binder (Response Trailer)
 
-Used in TrR (Phase 4) to bind the response to the request.
+Reserved. The associated data of a response binds it to its request ({{message-protection}}), so
+this trailer is not sent.
 
-- `request_nonce`: 8 bytes (big-endian u64, echo of request nonce).
-- `mac`: Variable length.
+## Message Protection {#message-protection}
+
+Message bodies are sealed with the AEAD of the negotiated suite, under the write key of the sender.
+`request` is the request number from `Attest-Ticket`, encoded as 8 big-endian octets.
+
+| Message      | Counter        | Associated data, concatenated                                |
+| ------------ | -------------- | ------------------------------------------------------------ |
+| Request      | `request`      | `"openhttpa:"`, `Attest-Base-ID`                             |
+| Response     | server counter | `"openhttpa:"`, `Attest-Base-ID`, `request`                  |
+| Stream frame | sender counter | `"openhttpa:"`, `Attest-Base-ID`, `request`, `chain`, `last` |
+
+A request body is `{"ciphertext": hex}` and a response body is
+`{"nonce": server counter, "ciphertext": hex}`.
+
+The plaintext of a stream or WebSocket frame is padded before it is sealed: one octet `0x80`, then as
+few zero octets as bring it to a multiple of 2048. After authentication a receiver MUST remove the
+padding, and MUST refuse a frame that is not padded this way.
+
+A stream carries octets. Frames can divide them anywhere, and a frame can carry none. A sender SHOULD
+send one frame every 50 milliseconds whether or not it has data, and SHOULD end the stream after a
+whole number of seconds. It MAY send at once when 64 KiB or more are waiting. Otherwise the length,
+number and timing of frames would be those of a language model's tokens, which is enough to
+reconstruct much of a reply. The start of a stream, its duration in seconds and the volume of bulk
+data remain visible.
+
+A stream (`application/x-openhttpa-stream`) is a sequence of frames, each a 32-bit big-endian word,
+an 8-octet big-endian counter and the ciphertext. The highest bit of the word is `last`, the other
+31 bits are the length of the ciphertext. `chain` is 48 zero octets for the first frame and
+`SHA-384(chain || ciphertext)` of the previous frame afterwards. In the associated data, `last` is
+one octet, 0 or 1. The final frame, and only that one, MUST have `last` set. A receiver MUST treat a
+stream that stops earlier, or continues after it, as an error.
+
+A WebSocket is opened by a trusted request. Its keys and IVs come from
+`HKDF-SHA384(salt = request, IKM = Master Secret)` with the labels `openhttpa_v2_ws_client_key`,
+`openhttpa_v2_ws_server_key`, `openhttpa_v2_ws_client_iv` and `openhttpa_v2_ws_server_iv`. Frame
+counters start at 1 and MUST be consecutive in each direction. The plaintext of a frame is a list of
+zero or more messages, each one octet for the kind (0 for text, 1 for binary), a 32-bit big-endian
+length and the payload. After a message, a server SHOULD send a frame every 50 milliseconds until a
+second has passed without messages.
 
 # Protocol State Machine
 
@@ -796,7 +841,7 @@ identity assurance.
 ## Hybrid KEM Combiner
 
 To achieve IND-CCA2 security, `OpenHTTPA` implements a hybrid combiner following
-{{I-D.ietf-tls-hybrid-design}} Section 3.2.
+{{RFC9954}} Section 3.2.
 
 ### Combiner Input (IKM)
 
@@ -875,9 +920,10 @@ To achieve the required `< 5ms overhead` SLA in distributed Agentic Swarms, clie
 
 ### 0-RTT Cryptographic Binding
 
-1. The client derives an early `Handshake_PRK` using the decoupled `Resumption Master Secret` from the opaque ticket.
-2. Early session keys are expanded utilizing a specialized label: `openhttpa_v2_0rtt` and a newly generated 16-byte random salt.
-3. The server validates the ticket, enforces safe methods, and transparently decrypts the 0-RTT request.
+1. The client derives an early `Handshake_PRK` from the `Resumption Master Secret` of the parent 1-RTT session in which the ticket was issued; the ticket itself is opaque to the client and is sent in clear in `Attest-Ticket-Resumption`.
+2. Early session keys are expanded utilizing a specialized label: `openhttpa_v2_0rtt` and a newly generated 16-byte random salt. The salt MUST be present (`Attest-Ticket` mode `0x01`); a server MUST reject a 0-RTT flight without one, and MUST NOT resume the ticket's original session keys, whose AEAD nonces have already been used by the parent session.
+3. Both peers restart the client and server AEAD counters at 1 and start an empty replay window under the early keys, and address the flight as a new AtB whose identifier is `SHA-384("openhttpa 0rtt atb" || parent_AtB_ID || salt)` truncated to a 128-bit UUID (version 4 bits set), so that the flight never replaces its parent session.
+4. The server validates the ticket, enforces safe methods and single use of the ticket, and decrypts the 0-RTT request.
 
 ### 0-RTT Forward Secrecy Limitations
 
@@ -889,24 +935,23 @@ Similar to TLS 1.3 early data (Section 8 of {{RFC9846}}), 0-RTT requests do not 
 
 Furthermore, because 0-RTT payloads are susceptible to network-level replays before the server can inject a fresh nonce, the server MUST maintain a sliding-window strike register (replay cache) of all nonces observed across all recently active resumed sessions within the ticket expiry window.
 
-# Agentic Swarms & Multi-Hop Provenance
+# Agent Delegation {#agent-delegation}
 
-Autonomous Agentic Swarms require mutually authenticated, hardware-verified communication channels to perform automated transactions without human oversight. `OpenHTTPA` enables an Attested Agent Mesh (AAM) by maintaining cryptographic provenance across multi-hop agent delegations.
+Agents that delegate work to each other use one mutually attested session per hop. Trust does not
+extend further: an agent that needs assurance about an indirect peer has to attest that peer itself.
 
 ## Attest-Provenance
 
-The `Attest-Provenance` header provides a chain of custody representing all participating agents in a multi-hop request. Each agent in the routing path MUST append its own hardware identity (derived from its TEE quote) to the provenance list before forwarding the request.
-
-- Example: `Attest-Provenance: "agent-a-hash", "agent-b-hash"`
-
-This enables the final receiving service to mathematically verify not only the immediate sender, but the entire chain of trust, ensuring no unverified intermediary altered the request.
+The optional `Attest-Provenance` header lists the agents that handled a request, as a Byte Sequence
+holding JSON. It is meant for tracing. The entries are claims of the sender. They are not signed, and
+a receiver MUST NOT use them for authorization.
 
 # Confidential Oracle Extension
 
 The `OpenHTTPA` Confidential Oracle Extension enables a TEE-based agent to act as a "Trustless Bridge"
 between Web2 APIs and Web3 environments (e.g., Bitcoin, EVM). This extension ensures
 that off-chain data is fetched, processed, and cryptographically bound to the hardware
-evidence before being transmitted to an on-chain verifier.
+evidence before it leaves the TEE.
 
 ## Protocol Binding
 
@@ -921,16 +966,11 @@ ReportData = SHA-512(Domain_Prefix || Transcript_Hash)
 
 The `Domain_Prefix` MUST be the ASCII string `"openhttpa hs server"` or `"openhttpa hs client"`; `ReportData` is the handshake binding value `R` of the normative core. The value placed in hardware evidence is the binding digest `D` derived from it ({{binding-digest}}), carried as the evidence's Attestation Profile defines ({{attestation-profiles}}). A full SHA-512 output fills the 64-octet `REPORT_DATA` register without truncation (see Hash Strength in Security Considerations for its classical and quantum bounds).
 
-## On-Chain Verification
+## Verification
 
-The Oracle response incorporates a hardware quote and, optionally, a ZK-STARK proof
-(e.g., generated via RISC Zero) that proves the integrity of the data transformation.
-Smart contracts verify:
-
-1.  **Handshake Consistency**: The `transcript_hash` in the quote matches the session.
-2.  **Hardware Integrity**: The quote was generated by a valid TEE (verified via DCAP/SNP).
-3.  **Data Correctness**: The ZK proof (if present) confirms that the Web2 payload
-    correctly corresponds to the claimed on-chain state.
+The Oracle response carries a hardware quote. The relying party MUST verify that quote as for any
+other `OpenHTTPA` evidence before it uses the data. Verification by a smart contract is out of
+scope for this document.
 
 # Semantic Binding via AHL
 
@@ -1081,10 +1121,9 @@ of stable hardware identifiers.
 
 ## Provenance Tracking
 
-The `Attest-Provenance` header provides a chain of custody for multi-hop agent delegation.
-While essential for security auditing, this chain reveals the topology of the agent mesh.
-Implementations MUST ensure that provenance data is only transmitted within established
-`OpenHTTPA` sessions to prevent leakage to unauthorized observers.
+The `Attest-Provenance` header reveals the topology of an agent mesh. Like all header fields, it is
+authenticated by the ticket but not encrypted by `OpenHTTPA`. Senders SHOULD omit names and endpoints
+that the receiver does not need.
 
 # Implementation Status
 
@@ -1109,13 +1148,14 @@ This section records the implementation status as of November 2026.
   including `openhttpa/v1/hs-server-transcript` and `openhttpa/v1/epoch-session-binding`. The
   workload host's TCB differs from that of {{live-snp-vector}}; see {{tcb-across-hosts}}. All
   three Root-MAs ran on one provider, so a multi-provider quorum has not been run live.
-- **Class A, specified** (`direct-sev-snp`, `direct-tdx`): this document gives the wire
-  specification for Google Cloud and bare-metal deployments. The verifier in `openhttpa-proxy-rs`
-  recognises Class A quotes and policies and refuses them by name, because no Class A verifier has
-  been validated against live evidence yet.
+- **Class A, `direct-tdx`**: `openhttpa-proxy-rs` generates and verifies this evidence. On a
+  Google Cloud C3 guest, OHMP authorities and a workload attested to each other with it. The
+  verifier pins `MRTD` and all four `RTMR`s directly and does not replay the event log.
+- **Class A, `direct-sev-snp`**: specified only. The verifier recognises these quotes and policies
+  and refuses them by name.
 - **Formal models**: ProVerif and Tamarin models of the handshake are maintained with the
   reference implementation. The Tamarin model tags each role's signature as in
-  {{identity-signatures}}; it was not re-run for this revision.
+  {{identity-signatures}}. All six of its lemmas are verified.
 
 # Acknowledgements
 
@@ -1165,7 +1205,6 @@ Protocol (HTTP) Field Name Registry":
 | `Attest-Key-Shares`              | SFV      | This document |
 | `Attest-Key-Share`               | SFV      | This document |
 | `Attest-Random`                  | SFV      | This document |
-| `Attest-Encrypted-Hello`         | SFV      | This document |
 | `Attest-Policies`                | SFV      | This document |
 | `Attest-Base-Creation`           | SFV      | This document |
 | `Attest-Blocklist`               | SFV      | This document |

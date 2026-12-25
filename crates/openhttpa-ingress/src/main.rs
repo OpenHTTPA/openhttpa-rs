@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright 2026 The OpenHTTPA Foundation (openhttpa.org)
+//! Experimental TEE-native ingress. **Not usable yet**: events are logged, not
+//! sent to a broker, and clients are not authenticated.
 #![deny(clippy::unwrap_used)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
@@ -94,8 +96,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let executor = Arc::new(AtHsExecutor::with_config(
         vec![CipherSuite::X25519MlKem768Aes256GcmSha384],
         vec![ProtocolVersion::V2],
-        true,  // require_client_attestation
-        false, // disable_mock in production
+        true,  // strict_attestation: this server must have evidence of its own
+        false, // allow_debug
     ));
 
     let registry = Arc::new(AtbRegistry::with_capacity(10_000));

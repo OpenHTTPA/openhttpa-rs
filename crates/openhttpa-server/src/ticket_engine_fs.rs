@@ -2,8 +2,6 @@
 // Copyright 2026 The `OpenHTTPA` Foundation (openhttpa.org)
 
 use openhttpa_core::session::ticket::{TicketEngine, TicketKey};
-use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
 
 /// A wrapper around `TicketEngine` that persists master keys to disk.
@@ -12,18 +10,6 @@ use std::path::PathBuf;
 pub struct FileTicketEngine {
     engine: TicketEngine,
     path: PathBuf,
-}
-
-#[derive(Serialize, Deserialize)]
-struct TicketKeyState {
-    key: [u8; 32],
-    counter: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct EngineState {
-    current: TicketKeyState,
-    previous: Option<TicketKeyState>,
 }
 
 /// Errors that can occur when loading or persisting a `FileTicketEngine`.
@@ -63,17 +49,14 @@ impl FileTicketEngine {
     /// Returns `Err` if the key file exists but cannot be read or parsed.
     pub fn new(path: PathBuf) -> Result<Self, TicketEngineError> {
         if path.exists() {
-            let data = fs::read(&path).map_err(TicketEngineError::Io)?;
-            let state = serde_json::from_slice::<EngineState>(&data)
-                .map_err(|e| TicketEngineError::Corrupt(e.to_string()))?;
-            let current = TicketKey::from_parts(state.current.key, state.current.counter);
-            let previous = state
-                .previous
-                .map(|p| TicketKey::from_parts(p.key, p.counter));
-            return Ok(Self {
-                engine: TicketEngine::from_parts(current, previous),
-                path,
-            });
+            let engine = TicketEngine::load_from_file(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    TicketEngineError::Corrupt(e.to_string())
+                } else {
+                    TicketEngineError::Io(e)
+                }
+            })?;
+            return Ok(Self { engine, path });
         }
 
         // No existing file — generate fresh keys and persist.
@@ -84,11 +67,13 @@ impl FileTicketEngine {
     }
 
     /// Access the underlying engine.
+    #[must_use]
     pub const fn engine(&self) -> &TicketEngine {
         &self.engine
     }
 
     /// Access the underlying engine mutably.
+    #[must_use]
     pub const fn engine_mut(&mut self) -> &mut TicketEngine {
         &mut self.engine
     }
@@ -107,42 +92,7 @@ impl FileTicketEngine {
     /// # Errors
     /// Returns [`std::io::Error`] if writing to disk fails or serialization fails.
     pub fn persist(&self) -> std::io::Result<()> {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let (current, previous) = self.engine.to_parts();
-        let (c_key, c_val) = current.to_parts();
-        let state = EngineState {
-            current: TicketKeyState {
-                key: c_key,
-                counter: c_val,
-            },
-            previous: previous.map(|p| {
-                let (k, v) = p.to_parts();
-                TicketKeyState { key: k, counter: v }
-            }),
-        };
-
-        let data = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
-
-        // Atomic write with secure permissions (0600)
-        let mut tmp_path = self.path.clone();
-        tmp_path.set_extension("tmp");
-
-        #[cfg(unix)]
-        {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true).mode(0o600);
-            let mut file = options.open(&tmp_path)?;
-            file.write_all(&data)?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(&tmp_path, data)?;
-        }
-
-        fs::rename(&tmp_path, &self.path)
+        self.engine.save_to_file(&self.path)
     }
 }
 
@@ -150,6 +100,7 @@ impl FileTicketEngine {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     // ── FileTicketEngine::new — happy path ────────────────────────────────
@@ -180,6 +131,16 @@ mod tests {
             "should reload persisted engine: {:?}",
             engine2.err()
         );
+    }
+
+    #[test]
+    fn loads_files_written_before_tickets_had_their_own_keys() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ticket.key");
+        let key = vec!["7"; 32].join(",");
+        let old = format!(r#"{{"current":{{"key":[{key}],"counter":9}},"previous":null}}"#);
+        fs::write(&path, old).unwrap();
+        assert!(FileTicketEngine::new(path).is_ok());
     }
 
     // ── FileTicketEngine::new — SEC-02: corrupt key surfaces as Err ───────

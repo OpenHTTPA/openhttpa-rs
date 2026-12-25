@@ -100,6 +100,10 @@ impl OpenHttpaService for AttestHandshakeService {
                 &openhttpa_core::handshake::AtHsRequest {
                     client_suites: &client_suites,
                     client_versions: &client_versions,
+                    client_offer: &openhttpa_headers::transcript::offer_hash(
+                        &req.cipher_suites,
+                        &req.versions,
+                    ),
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,

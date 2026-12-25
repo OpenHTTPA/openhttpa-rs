@@ -170,13 +170,15 @@ Automatically selects the best available TEE provider based on current system ca
 1. `OPENHTTPA_TEE_PROVIDER` environment variable (highest priority).
 2. `config.preferred_type` if set.
 3. Priority-based hardware auto-detection in the following order:
-   1. NVIDIA GPU (`nvidia_gpu` feature)
-   2. Intel TDX (`tdx` feature)
-   3. AMD SEV-SNP (`sev_snp` feature)
-   4. AWS Nitro Enclaves (`aws_nitro` feature)
-   5. Intel SGX (`sgx` feature)
-   6. TPM 2.0 (`tpm` feature)
-   7. Arm TrustZone (`trustzone` feature)
+   1. Intel TDX (`tdx` feature)
+   2. AMD SEV-SNP (`sev_snp` feature)
+   3. AWS Nitro Enclaves (`aws_nitro` feature)
+   4. Intel SGX (`sgx` feature)
+   5. TPM 2.0 (`tpm` feature)
+   6. Arm TrustZone (`trustzone` feature)
+
+   GPUs are never picked here. `detect_all_providers` adds them after a CPU TEE.
+
 4. MockTeeProvider fallback (only if `config.allow_mock` is `true` and the `mock` feature is enabled).
 
 ### Returns
@@ -285,14 +287,14 @@ Source: [evidence.rs](file:///home/ub/tmp/openhttpa-rs/crates/openhttpa-tee/src/
 
 Strongly typed evidence produced by `TeeAdapter::generate_evidence`.
 
-| Variant                                                                           | Fields                                                                     | Description |
-| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ----------- |
-| `Tdx { tdx_report: Vec<u8>, cert_chain: Vec<u8> }`                                | Raw TDX TD-Report and DER certificate chain.                               |
-| `SevSnp { report: Vec<u8>, vcek_cert: Vec<u8>, cert_chain: Vec<u8> }`             | SNP attestation report, VCEK certificate, and full chain.                  |
-| `Tpm { pcr_quote: Vec<u8>, pcr_values: HashMap<u32, Vec<u8>>, ak_cert: Vec<u8> }` | TPM 2.0 PCR quote, individual PCR values, and Attestation Key certificate. |
-| `NvidiaGpu { rim_cert: Vec<u8>, gpu_attestation_cert: Vec<u8>, nonce: [u8; 32] }` | NVIDIA RIM certificate, GPU attestation certificate, and the fresh nonce.  |
-| `AwsNitro { document: Vec<u8> }`                                                  | AWS Nitro Enclave attestation document (CBOR-encoded).                     |
-| `Mock { fake_quote: Vec<u8> }`                                                    | Simulated evidence for testing.                                            |
+| Variant                                                                           | Fields                                                                                 | Description |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ----------- |
+| `Tdx { tdx_report: Vec<u8>, cert_chain: Vec<u8> }`                                | Raw TDX TD-Report and DER certificate chain.                                           |
+| `SevSnp { report: Vec<u8>, vcek_cert: Vec<u8>, cert_chain: Vec<u8> }`             | SNP attestation report, VCEK certificate, and full chain.                              |
+| `Tpm { pcr_quote: Vec<u8>, pcr_values: HashMap<u32, Vec<u8>>, ak_cert: Vec<u8> }` | TPM 2.0 PCR quote, individual PCR values, and Attestation Key certificate.             |
+| `NvidiaGpu { evidence: Bytes }`                                                   | JSON-encoded `NvidiaGpuEvidenceList`: one signed report and certificate chain per GPU. |
+| `AwsNitro { document: Vec<u8> }`                                                  | AWS Nitro Enclave attestation document (CBOR-encoded).                                 |
+| `Mock { fake_quote: Vec<u8> }`                                                    | Simulated evidence for testing.                                                        |
 
 ### `EvidenceBundle` (Struct)
 

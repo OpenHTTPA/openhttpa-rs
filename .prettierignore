@@ -9,8 +9,6 @@ bindings/nodejs/index.d.ts
 **/pkg/**
 **/bindings/nodejs/build/**
 
-# Submodules (rely on upstream formatting)
-crates/openhttpa-contract/lib/
 demo/multiparty-webapp/frontend/wasm/
 modules/browser-extension/wasm/
 
@@ -66,7 +64,6 @@ docs/ietf/*.html
 docs/ietf/*.xml
 
 
-crates/openhttpa-contract/cache/solidity-files-cache.json
 
 # Verbatim third-party evidence fixtures (byte-exact, checked by SHA256SUMS)
 **/testdata/**

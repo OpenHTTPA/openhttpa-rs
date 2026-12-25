@@ -57,8 +57,8 @@ test.describe('Production Domain Verification (openhttpa.org)', () => {
     const origin = await page.evaluate(() => window.location.origin);
     const wsBase = origin.replace('http://', 'ws://').replace('https://', 'wss://');
 
-    // The log should contain a line like "→ WS ws://127.0.0.1:3001/api/ws?atb-id=..."
-    await expect(log).toContainText(new RegExp(`→ WS ${wsBase}/api/ws\\?atb-id=`, 'i'), {
+    // The log should contain a line like "→ WS ws://127.0.0.1:3001/api/ws"
+    await expect(log).toContainText(new RegExp(`→ WS ${wsBase}/api/ws`, 'i'), {
       timeout: 10000,
     });
 
@@ -73,9 +73,9 @@ test.describe('Production Domain Verification (openhttpa.org)', () => {
     await expect(page.locator('#wasm-status')).toContainText(/Session ready/i, { timeout: 15000 });
 
     await page.selectOption('#mcp-tool', 'tools/list');
-    await page.click('text=Execute Confidential Tool');
+    await page.click('text=Call tool');
 
-    await expect(page.locator('#mcp-res-panel')).toHaveClass(/vis/, { timeout: 10000 });
-    await expect(page.locator('#mcp-status')).toHaveText(/✓ Success/i);
+    await expect(page.locator('#mcp-res-panel')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('#mcp-status')).toHaveText(/✓ .+ answered/i);
   });
 });

@@ -33,7 +33,8 @@
 on:
   push:
     tags:
-      - 'v*'
+      # Version tags only: audit tags such as 'vv-2026-12-22' must not publish.
+      - 'v[0-9]*'
   workflow_dispatch:
 
 # ─── Permissions & Capabilities ──────────────────────────────────────────────

@@ -50,7 +50,7 @@ test.describe('A2A Messaging', () => {
     );
 
     // 3. Send the message
-    await page.click('text=Send Secure A2A Message');
+    await page.click('text=Send message');
 
     // 4. Verify UI success state
     await expect(page.locator('#a2a-status')).toContainText(/✓ Message sent: delivered/i, {
@@ -73,7 +73,7 @@ test.describe('A2A Messaging', () => {
 
     // Enter invalid JSON
     await page.fill('#a2a-payload', '{ invalid-json }');
-    await page.click('text=Send Secure A2A Message');
+    await page.click('text=Send message');
 
     // Verify error in log
     const log = page.locator('#plog');
@@ -89,7 +89,7 @@ test.describe('A2A Messaging', () => {
     await page.fill('#a2a-payload', '{"hello": "auto-handshake"}');
 
     // 2. Click Send
-    await page.click('text=Send Secure A2A Message');
+    await page.click('text=Send message');
 
     // 3. Verify Log shows auto-handshake
     const log = page.locator('#plog');

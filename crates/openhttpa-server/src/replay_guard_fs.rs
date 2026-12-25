@@ -35,19 +35,25 @@ struct ReplayState {
 
 impl<const W: usize> FileReplayGuard<W> {
     /// Create a new file-backed replay guard. Loads state from `path` if it exists.
-    #[must_use]
-    pub fn new(path: PathBuf) -> Self {
+    ///
+    /// # Errors
+    /// If the file exists but can't be read, is damaged or was written with
+    /// another `W`. Starting empty instead would accept every old nonce again.
+    pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let guard = ReplayGuard::new();
-        if path.exists()
-            && let Ok(data) = fs::read(&path)
-            && let Ok(state) = serde_json::from_slice::<ReplayState>(&data)
-            && state.window.len() == W
-        {
-            let mut window = [0u64; W];
-            window.copy_from_slice(&state.window);
-            guard.import_state(state.highest, window);
+        match fs::read(&path) {
+            Ok(data) => {
+                let invalid = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
+                let state: ReplayState =
+                    serde_json::from_slice(&data).map_err(|e| invalid(e.to_string()))?;
+                let window = <[u64; W]>::try_from(state.window)
+                    .map_err(|w| invalid(format!("window of {} words, not {W}", w.len())))?;
+                guard.import_state(state.highest, window);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        Self { guard, path }
+        Ok(Self { guard, path })
     }
 
     /// Check if a nonce is valid.
@@ -108,6 +114,7 @@ impl<const W: usize> FileReplayGuard<W> {
         {
             let mut f = tmp_file;
             f.write_all(&data)?;
+            f.sync_all()?;
         }
         fs::rename(&tmp_path, &self.path)
     }
@@ -125,16 +132,21 @@ mod tests {
         let path = dir.path().join("replay.json");
 
         {
-            let guard = FileReplayGuard::<4>::new(path.clone());
+            let guard = FileReplayGuard::<4>::new(path.clone()).unwrap();
             guard.accept(100).unwrap();
             guard.accept(101).unwrap();
         }
 
         // Re-load from same file
-        let guard = FileReplayGuard::<4>::new(path);
+        let guard = FileReplayGuard::<4>::new(path.clone()).unwrap();
         assert!(guard.check(100).is_err()); // Replay
         assert!(guard.check(101).is_err()); // Replay
         assert!(guard.check(102).is_ok()); // Fresh
+
+        // Damaged state must not pass for an empty one.
+        assert!(FileReplayGuard::<8>::new(path.clone()).is_err());
+        fs::write(&path, b"{").unwrap();
+        assert!(FileReplayGuard::<4>::new(path).is_err());
     }
 
     #[test]
@@ -142,7 +154,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("replay_window.json");
 
-        let guard = FileReplayGuard::<1>::new(path); // Window = 1*64 = 64
+        let guard = FileReplayGuard::<1>::new(path).unwrap(); // Window = 1*64 = 64
         guard.accept(1000).unwrap();
 
         // 1000 - 64 = 936. So 935 should be too old.

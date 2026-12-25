@@ -71,8 +71,8 @@ impl CollateralFetcher {
             allowed_domains: [
                 vec![
                     ".trustauthority.intel.com".to_owned(),
-                    ".kdsintpk.amd.com".to_owned(),
-                    ".nras.nvidia.com".to_owned(),
+                    ".kdsintf.amd.com".to_owned(),
+                    ".attestation.nvidia.com".to_owned(),
                 ],
                 loopback,
             ]

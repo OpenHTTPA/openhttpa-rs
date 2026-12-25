@@ -80,7 +80,7 @@ Fully describes the key-exchange algorithm, AEAD algorithm, and HKDF hash functi
 #[non_exhaustive]
 pub enum CipherSuite {
     X25519MlKem768Aes256GcmSha384,    // Recommended default — PQC hybrid
-    P384MlKem1024Aes256GcmSha384,     // PQC hybrid, stronger classical component
+    P384MlKem1024Aes256GcmSha384,     // PQC hybrid, larger parameter sets
     X25519Aes256GcmSha384,            // Classical only
     #[deprecated(note = "S-04: asymmetric security-level mismatch")]
     P256Aes256GcmSha256,              // Classical only (retained for wire compat)
@@ -88,23 +88,23 @@ pub enum CipherSuite {
 }
 ```
 
-| Variant                         | Numeric ID | Post-Quantum | Notes                        |
-| ------------------------------- | ---------- | ------------ | ---------------------------- |
-| `X25519MlKem768Aes256GcmSha384` | `0x0001`   | ✓            | Recommended default          |
-| `P384MlKem1024Aes256GcmSha384`  | `0x0002`   | ✓            | Stronger classical component |
-| `X25519Aes256GcmSha384`         | `0x0101`   | ✗            | Classical-only deployments   |
-| `P256Aes256GcmSha256`           | `0x0102`   | ✗            | **Deprecated** (S-04)        |
-| `X25519ChaCha20Poly1305Sha256`  | `0x0103`   | ✗            | Software-optimised           |
+| Variant                         | Numeric ID | Post-Quantum | Notes                      |
+| ------------------------------- | ---------- | ------------ | -------------------------- |
+| `X25519MlKem768Aes256GcmSha384` | `0x0001`   | ✓            | Recommended default        |
+| `P384MlKem1024Aes256GcmSha384`  | `0x0002`   | ✓            | Larger parameter sets      |
+| `X25519Aes256GcmSha384`         | `0x0101`   | ✗            | Classical-only deployments |
+| `P256Aes256GcmSha256`           | `0x0102`   | ✗            | **Deprecated** (S-04)      |
+| `X25519ChaCha20Poly1305Sha256`  | `0x0103`   | ✗            | Software-optimised         |
 
 #### Methods
 
-| Signature                                      | Description                                                                                   |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `const fn preferred_list() -> &'static [Self]` | Returns all suites ordered from most to least preferred (excludes deprecated `P256` variant). |
-| `const fn is_post_quantum(&self) -> bool`      | Returns `true` if this suite uses an ML-KEM component.                                        |
-| `const fn numeric_id(self) -> u16`             | Returns the stable 16-bit wire identifier used in transcript binding.                         |
-| `impl Display`                                 | Serialises to the wire token string (e.g. `"X25519_ML_KEM768_AES256GCM_SHA384"`).             |
-| `impl FromStr`                                 | Parses from a wire token string; returns `Err(())` for unknown variants.                      |
+| Signature                                      | Description                                                                                      |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `const fn preferred_list() -> &'static [Self]` | Returns the implemented (hybrid PQC) suites, most preferred first; no other suite is negotiated. |
+| `const fn is_post_quantum(&self) -> bool`      | Returns `true` if this suite uses an ML-KEM component.                                           |
+| `const fn numeric_id(self) -> u16`             | Returns the stable 16-bit wire identifier used in transcript binding.                            |
+| `impl Display`                                 | Serialises to the wire token string (e.g. `"X25519_ML_KEM768_AES256GCM_SHA384"`).                |
+| `impl FromStr`                                 | Parses from a wire token string; returns `Err(())` for unknown variants.                         |
 
 ---
 
