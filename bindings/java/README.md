@@ -4,9 +4,9 @@ These bindings allow Java applications to natively communicate with OpenHTTPA en
 
 ## Project Structure
 
-- `src/main/java/org/openhttpa`: The core Java API (`ConfidentialClient.java`)
-- `src/test/java/org/openhttpa`: Comprehensive JUnit tests covering edge cases and lifecycle management.
-- `examples/JavaApp`: A full example application demonstrating how to initialize the TEE and send a confidential LLM prompt.
+- `org/openhttpa`: The core Java API (`ConfidentialClient.java`)
+- `src/test/java/org/openhttpa`: JUnit tests. The one that needs a server runs if `OPENHTTPA_SERVER` is set.
+- `examples/JavaApp`: An example that sends a confidential LLM prompt.
 
 ## Build Requirements
 
@@ -23,7 +23,7 @@ To build and run the Java side, ensure you have JDK 17+ installed.
 See `examples/JavaApp` for a complete example. In short:
 
 ```java
-try (ConfidentialClient client = new ConfidentialClient("sgx")) {
-    String response = client.chat("https://enclave:8443", "llama", "prompt");
-}
+String response = ConfidentialClient.chat("https://enclave:8443", "llama3", "prompt");
 ```
+
+Run with `-Djava.library.path` pointing at the directory of `libopenhttpa_java.so`.

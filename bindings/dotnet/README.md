@@ -5,8 +5,8 @@ These bindings allow .NET/C# applications to natively communicate with OpenHTTPA
 ## Project Structure
 
 - `OpenHttpaClient.cs`: The core C# API wrapping the native `libopenhttpa_c` library.
-- `tests/ClientTests.cs`: Comprehensive xUnit tests covering edge cases and unmanaged resource disposal.
-- `examples/DotNetApp`: A full example application demonstrating how to initialize the TEE and send a confidential LLM prompt.
+- `tests`: xUnit tests. The one that needs a server runs if `OPENHTTPA_SERVER` is set.
+- `examples/DotNetApp`: An example that sends a confidential LLM prompt.
 
 ## Build Requirements
 
@@ -16,15 +16,20 @@ To build the native C library:
 cargo build --release -p openhttpa-c
 ```
 
-To build and run the .NET side, ensure you have the .NET 8.0+ SDK installed.
+To build and run the .NET side, ensure you have the .NET 8.0+ SDK installed, and that the loader finds the
+library:
+
+```bash
+LD_LIBRARY_PATH=../../target/release dotnet test tests
+```
 
 ## Usage
 
 See `examples/DotNetApp` for a complete example. In short:
 
 ```csharp
-using (var client = new OpenHttpaClient("sgx"))
+using (var client = new OpenHttpaClient())
 {
-    string response = client.Chat("https://enclave:8443", "llama", "prompt");
+    string response = client.Chat("https://enclave:8443", "llama3", "prompt");
 }
 ```

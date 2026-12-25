@@ -1,40 +1,34 @@
 package org.openhttpa;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import org.junit.jupiter.api.Test;
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 public class ConfidentialClientTest {
-
-    @Test
-    public void testClientCreationAndDisposal() {
-        // Edge case: Test that instantiating and immediately closing doesn't crash or leak memory
-        try (ConfidentialClient client = new ConfidentialClient("sgx")) {
-            assertNotNull(client, "Client should be initialized");
-        } catch (Exception e) {
-            fail("Exception thrown during lifecycle: " + e.getMessage());
-        }
+    private static void assertFails(String endpoint, String prompt, String reason) {
+        RuntimeException e = assertThrows(
+                RuntimeException.class, () -> ConfidentialClient.chat(endpoint, "llama3", prompt));
+        assertTrue(e.getMessage().contains(reason), e.getMessage());
     }
 
     @Test
-    public void testInvalidHardwareType() {
-        // Edge case: Initializing with an unsupported TEE type
-        Exception exception = assertThrows(RuntimeException.class, () -> {
-            new ConfidentialClient("unsupported_tee");
-        });
-        
-        // Error is propagated from the Rust JNI layer
-        assertTrue(exception.getMessage().contains("Unsupported TEE") || exception.getMessage().contains("Failed"));
+    public void nullArgumentsAreAnErrorNotACrash() {
+        assertFails(null, "hello", "Invalid endpoint string");
+        assertFails("http://127.0.0.1:1", null, "Invalid prompt string");
     }
 
     @Test
-    public void testChatWithNullPrompt() {
-        // Edge case: Ensuring null prompts from the Java side are handled safely
-        try (ConfidentialClient client = new ConfidentialClient("sgx")) {
-            Exception exception = assertThrows(NullPointerException.class, () -> {
-                client.chat("http://localhost:8080", "llama-3", null);
-            });
-        } catch (Exception e) {
-            fail("Failed to setup client");
-        }
+    public void anInvalidOrUnreachableServerIsAnError() {
+        assertFails("not a uri", "hello", "Invalid endpoint URI");
+        assertFails("http://127.0.0.1:1", "hello", "");
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "OPENHTTPA_SERVER", matches = ".+")
+    public void aServerAnswers() {
+        String reply = ConfidentialClient.chat(System.getenv("OPENHTTPA_SERVER"), "llama3", "Hello");
+        assertTrue(reply.contains("Hello"), reply);
     }
 }
