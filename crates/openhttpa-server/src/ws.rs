@@ -97,6 +97,7 @@
 //!     .with_state(state);
 //! ```
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use axum::{
@@ -107,10 +108,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use futures::stream::{SplitSink, SplitStream};
+use futures::{SinkExt as _, StreamExt as _};
 use http::request::Parts;
+use tokio::sync::mpsc;
 use tracing::{debug, instrument};
 
 use openhttpa_crypto::aead::{AeadAlgorithm, AeadError, AeadNonce, BoundAeadKey};
+use openhttpa_headers::record::{self, BULK_BYTES, FRAME_INTERVAL, FRAMES_PER_BURST};
 use openhttpa_proto::{AtbId, CipherSuite};
 
 use crate::atb_registry::AtbRegistry;
@@ -123,7 +128,7 @@ const MSG_TEXT: u8 = 0x00;
 const MSG_BINARY: u8 = 0x01;
 
 /// Minimum possible length for an encrypted WebSocket frame (nonce + type + tag).
-const MIN_FRAME: usize = 12 + 1 + 16;
+const MIN_FRAME: usize = 12 + record::PADDING_BLOCK + 16;
 
 // ─── Public errors ─────────────────────────────────────────────────────────────
 
@@ -154,6 +159,14 @@ pub enum WsError {
     /// An unknown message type prefix byte was found inside the plaintext.
     #[error("unknown message type byte: {0:#04x}")]
     UnknownType(u8),
+
+    /// The decrypted message is not padded as ADR-009 requires.
+    #[error("message is not padded")]
+    Padding,
+
+    /// The decrypted frame is not a list of messages.
+    #[error("malformed message")]
+    Malformed,
 
     /// UTF-8 decoding failed on a frame tagged as text.
     #[error("text frame contains invalid UTF-8: {0}")]
@@ -404,10 +417,19 @@ fn derive_ws_subkeys(
 ///
 /// Frame counters must be consecutive. A repeated frame is rejected with
 /// [`WsError::NonceReplay`], a gap with [`WsError::FrameMissing`].
+///
+/// ## Timing
+///
+/// Messages are queued and leave at fixed intervals, see [`FRAME_INTERVAL`]. A
+/// frame holds whatever was queued since the last one. Once something is sent,
+/// frames continue for at least another second, with or without messages in
+/// them, so an observer doesn't see how many messages there were, or when.
 pub struct AttestWsSession {
-    ws: WebSocket,
-    /// Server → Client encryption key (TLS 1.3 XOR nonce construction).
-    outbound: BoundAeadKey,
+    ws: SplitStream<WebSocket>,
+    /// To the task that seals and sends, [`send_paced`].
+    outgoing: mpsc::Sender<Outgoing>,
+    /// Messages of the last frame that [`Self::recv`] hasn't returned yet.
+    received: VecDeque<WsPayload>,
     /// Client → Server decryption key.
     inbound: BoundAeadKey,
     /// The write IV of the *inbound* key, used to extract the counter from
@@ -439,9 +461,14 @@ impl AttestWsSession {
         let atb_id_bytes = *atb_id.as_uuid().as_bytes();
         let mut aad = openhttpa_proto::AAD_PREFIX.to_vec();
         aad.extend_from_slice(atb_id.to_string().as_bytes());
+        let (sink, ws) = ws.split();
+        // Bounded: a fast sender has to wait for a slow connection.
+        let (outgoing, queue) = mpsc::channel(64);
+        tokio::spawn(send_paced(sink, outbound, aad.clone(), queue));
         Self {
             ws,
-            outbound,
+            outgoing,
+            received: VecDeque::new(),
             inbound,
             inbound_iv,
             algorithm,
@@ -451,31 +478,10 @@ impl AttestWsSession {
         }
     }
 
-    // ── Frame encoding helpers ──────────────────────────────────────────────
-
-    /// Encode a plaintext application payload into an encrypted WS frame.
-    ///
-    /// Wire layout: `[12-byte nonce] || [AES-256-GCM( type_byte || payload )]`
-    fn encode_frame(&self, type_byte: u8, payload: &[u8]) -> Result<Vec<u8>, WsError> {
-        let mut plaintext = Vec::with_capacity(1 + payload.len());
-        plaintext.push(type_byte);
-        plaintext.extend_from_slice(payload);
-
-        let nonce = self
-            .outbound
-            .seal(&self.aad, &mut plaintext)
-            .map_err(|e| WsError::AeadSeal(e.to_string()))?;
-
-        let mut frame = Vec::with_capacity(12 + plaintext.len());
-        frame.extend_from_slice(&nonce.0);
-        frame.extend_from_slice(&plaintext);
-        Ok(frame)
-    }
-
-    /// Decode an encrypted WS frame into a [`WsPayload`].
+    /// Decrypt a frame and queue its messages in `self.received`.
     ///
     /// Wire layout expected: `[12-byte nonce] || [ciphertext+tag]`
-    fn decode_frame(&mut self, frame: &[u8]) -> Result<WsPayload, WsError> {
+    fn decode_frame(&mut self, frame: &[u8]) -> Result<(), WsError> {
         if frame.len() < MIN_FRAME {
             return Err(WsError::FrameTooShort {
                 len: frame.len(),
@@ -496,19 +502,29 @@ impl AttestWsSession {
 
         // Decrypt in place.
         let mut ciphertext = frame[12..].to_vec();
-        let plaintext = self.inbound.open(&nonce, &self.aad, &mut ciphertext)?;
+        let padded = self.inbound.open(&nonce, &self.aad, &mut ciphertext)?;
         self.last_inbound_counter = counter;
-
-        // First byte is the message type tag.
-        match plaintext.first().copied() {
-            Some(MSG_TEXT) => {
-                let text = String::from_utf8(plaintext[1..].to_vec())?;
-                Ok(WsPayload::Text(text))
-            }
-            Some(MSG_BINARY) => Ok(WsPayload::Binary(plaintext[1..].to_vec())),
-            Some(b) => Err(WsError::UnknownType(b)),
-            None => Err(WsError::FrameTooShort { len: 0, min: 1 }),
+        let plaintext = record::unpad(padded.to_vec()).map_err(|_| WsError::Padding)?;
+        for (kind, payload) in record::messages(&plaintext).map_err(|_| WsError::Malformed)? {
+            self.received.push_back(match kind {
+                MSG_TEXT => WsPayload::Text(String::from_utf8(payload.to_vec())?),
+                MSG_BINARY => WsPayload::Binary(payload.to_vec()),
+                other => return Err(WsError::UnknownType(other)),
+            });
         }
+        Ok(())
+    }
+
+    async fn queue(&self, out: Outgoing) -> Result<(), WsError> {
+        let closed = |_| WsError::Transport("the connection is closed".to_owned());
+        self.outgoing.send(out).await.map_err(closed)
+    }
+
+    async fn queue_message(&self, kind: u8, payload: &[u8]) -> Result<(), WsError> {
+        let mut message = Vec::new();
+        record::push_message(&mut message, kind, payload)
+            .map_err(|e| WsError::Transport(e.to_string()))?;
+        self.queue(Outgoing::Message(message)).await
     }
 
     // ── Public API ─────────────────────────────────────────────────────────
@@ -517,28 +533,20 @@ impl AttestWsSession {
     ///
     /// # Errors
     ///
-    /// Returns [`WsError`] if AEAD encryption fails or the underlying WebSocket
-    /// transport returns an error.
+    /// Returns [`WsError`] if the connection is closed, or the message is too large.
+    /// Success means that the message is queued, not that it was delivered.
     pub async fn send_text(&mut self, text: &str) -> Result<(), WsError> {
-        let frame = self.encode_frame(MSG_TEXT, text.as_bytes())?;
-        self.ws
-            .send(Message::Binary(frame.into()))
-            .await
-            .map_err(|e| WsError::Transport(e.to_string()))
+        self.queue_message(MSG_TEXT, text.as_bytes()).await
     }
 
     /// Send an encrypted binary message to the peer.
     ///
     /// # Errors
     ///
-    /// Returns [`WsError`] if AEAD encryption fails or the underlying WebSocket
-    /// transport returns an error.
+    /// Returns [`WsError`] if the connection is closed, or the message is too large.
+    /// Success means that the message is queued, not that it was delivered.
     pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), WsError> {
-        let frame = self.encode_frame(MSG_BINARY, data)?;
-        self.ws
-            .send(Message::Binary(frame.into()))
-            .await
-            .map_err(|e| WsError::Transport(e.to_string()))
+        self.queue_message(MSG_BINARY, data).await
     }
 
     /// Send a WebSocket Ping frame.  The peer should reply with a Pong.
@@ -549,22 +557,16 @@ impl AttestWsSession {
     ///
     /// Returns [`WsError`] if the underlying WebSocket transport returns an error.
     pub async fn send_ping(&mut self, payload: Vec<u8>) -> Result<(), WsError> {
-        self.ws
-            .send(Message::Ping(payload.into()))
-            .await
-            .map_err(|e| WsError::Transport(e.to_string()))
+        self.queue(Outgoing::Ping(payload)).await
     }
 
-    /// Close the WebSocket gracefully.
+    /// Close the WebSocket gracefully, after everything queued has been sent.
     ///
     /// # Errors
     ///
     /// Returns [`WsError`] if the underlying WebSocket transport returns an error.
     pub async fn close(&mut self) -> Result<(), WsError> {
-        self.ws
-            .send(Message::Close(None))
-            .await
-            .map_err(|e| WsError::Transport(e.to_string()))
+        self.queue(Outgoing::Close).await
     }
 
     /// Receive the next message from the peer.
@@ -579,14 +581,20 @@ impl AttestWsSession {
     /// [`WsPayload::Close`].
     pub async fn recv(&mut self) -> Option<Result<WsPayload, WsError>> {
         loop {
-            match self.ws.recv().await? {
+            if let Some(message) = self.received.pop_front() {
+                return Some(Ok(message));
+            }
+            match self.ws.next().await? {
                 Ok(Message::Binary(data)) => {
-                    return Some(self.decode_frame(&data));
+                    if let Err(e) = self.decode_frame(&data) {
+                        return Some(Err(e));
+                    }
                 }
+                // Frames are always binary. Decryption refuses anything else.
                 Ok(Message::Text(text)) => {
-                    // Plain-text frames should not appear after the upgrade;
-                    // treat as an unencrypted binary message for robustness.
-                    return Some(self.decode_frame(text.as_bytes()));
+                    if let Err(e) = self.decode_frame(text.as_bytes()) {
+                        return Some(Err(e));
+                    }
                 }
                 Ok(Message::Ping(_) | Message::Pong(_)) => {
                     // axum's WebSocket layer auto-replies to Pings.
@@ -616,6 +624,77 @@ impl AttestWsSession {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/// What [`AttestWsSession`] hands to [`send_paced`].
+enum Outgoing {
+    /// A message as [`record::push_message`] writes it.
+    Message(Vec<u8>),
+    Ping(Vec<u8>),
+    Close,
+}
+
+/// Seal and send what comes out of `queue`, until it closes or the connection
+/// fails. See "Timing" in [`AttestWsSession`].
+async fn send_paced(
+    mut sink: SplitSink<WebSocket, Message>,
+    key: BoundAeadKey,
+    aad: Vec<u8>,
+    mut queue: mpsc::Receiver<Outgoing>,
+) {
+    let seal = |messages: Vec<u8>| -> Result<Message, axum::Error> {
+        let mut data = record::pad(&messages);
+        let nonce = key.seal(&aad, &mut data).map_err(axum::Error::new)?;
+        Ok(Message::Binary([&nonce.0[..], &data].concat().into()))
+    };
+    let sent: Result<(), axum::Error> = async {
+        let mut open = true;
+        while open {
+            // Nothing leaves an idle connection.
+            let mut waiting = match queue.recv().await {
+                Some(Outgoing::Message(message)) => message,
+                Some(Outgoing::Ping(payload)) => {
+                    sink.send(Message::Ping(payload.into())).await?;
+                    continue;
+                }
+                Some(Outgoing::Close) | None => break,
+            };
+            let mut ticks = tokio::time::interval(FRAME_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let (mut frames, mut empty_frames) = (0_u32, 0_u32);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = ticks.tick() => {
+                        frames = frames.wrapping_add(1);
+                        empty_frames = if waiting.is_empty() { empty_frames + 1 } else { 0 };
+                        sink.send(seal(std::mem::take(&mut waiting))?).await?;
+                        let quiet = !open || empty_frames >= FRAMES_PER_BURST;
+                        if quiet && frames.is_multiple_of(FRAMES_PER_BURST) {
+                            break;
+                        }
+                    }
+                    out = queue.recv(), if open => match out {
+                        Some(Outgoing::Message(message)) => {
+                            waiting.extend_from_slice(&message);
+                            if waiting.len() >= BULK_BYTES {
+                                sink.send(seal(std::mem::take(&mut waiting))?).await?;
+                            }
+                        }
+                        Some(Outgoing::Ping(payload)) => {
+                            sink.send(Message::Ping(payload.into())).await?;
+                        }
+                        Some(Outgoing::Close) | None => open = false,
+                    }
+                }
+            }
+        }
+        sink.send(Message::Close(None)).await
+    }
+    .await;
+    if let Err(e) = sent {
+        debug!("WebSocket closed: {e}");
+    }
+}
 
 /// Map a [`CipherSuite`] to the corresponding [`AeadAlgorithm`].
 ///

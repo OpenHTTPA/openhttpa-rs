@@ -25,8 +25,9 @@ use openhttpa_server::{
         JsonHandshake, JsonHandshakeError, JsonHandshakeRequest, JsonHandshakeResponse,
     },
 };
-use openhttpa_tee::{TeeConfig, TeeProvider, detect_best_provider};
+use openhttpa_tee::{QuoteRequest, TeeConfig, TeeProvider, detect_best_provider};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha512};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::broadcast};
@@ -298,7 +299,8 @@ async fn submit(
     let mut parties = state.parties.write().expect("Lock poisoned");
     let party_id = req.party_id.clone();
     parties.insert(req.party_id, req.value);
-    info!("Received submission from {}: {}", party_id, req.value);
+    // Never log the value: the parties are told nobody else sees it.
+    info!("Received submission from {}", party_id);
     session.seal(&SubmitResponse {
         ok: true,
         status: "success".to_string(),
@@ -309,12 +311,38 @@ async fn submit(
 async fn result(State(state): State<AppState>, session: OpenHttpaSession) -> impl IntoResponse {
     let parties = state.parties.read().expect("Lock poisoned");
     let sum: i64 = parties.values().sum();
-    info!("Current MPC sum: {}", sum);
-    session.seal(&serde_json::json!({
-        "sum": sum,
-        "party_count": parties.len(),
-        "attestation_quote": "dGVzdC1xdW90ZQ==" // mock quote
-    }))
+    let party_count = parties.len();
+    drop(parties);
+    // Evidence for this result in this session.
+    let transcript = match session.transcript_hash() {
+        Ok(hash) => hash,
+        Err(status) => return status.into_response(),
+    };
+    let report_data = Sha512::new()
+        .chain_update(b"openhttpa demo sum v1")
+        .chain_update(transcript)
+        .chain_update(sum.to_be_bytes())
+        .chain_update((party_count as u64).to_be_bytes())
+        .finalize()
+        .into();
+    let quote = match state
+        .aths_state
+        .tee_provider
+        .generate_quote(&QuoteRequest { report_data })
+    {
+        Ok(quote) => quote,
+        Err(e) => {
+            error!("Quote generation failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    session
+        .seal(&serde_json::json!({
+            "sum": sum,
+            "party_count": party_count,
+            "attestation_quote": quote.raw_base64(),
+        }))
+        .into_response()
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -446,13 +474,19 @@ async fn chat_handle(
             last_msg,
         ];
 
-        let token_stream = futures::stream::iter(tokens.into_iter().map(|t| {
+        use futures::StreamExt as _;
+        // Spread out like the output of a model.
+        let tokens = futures::stream::iter(tokens).then(|t| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+            t
+        });
+        let token_stream = tokens.map(|t| {
             Ok::<_, openhttpa_server::LlmError>(serde_json::json!({
                 "choices": [{
                     "delta": { "content": t }
                 }]
             }))
-        }));
+        });
 
         return session.seal_stream(token_stream);
     }
@@ -478,7 +512,6 @@ async fn chat_handle(
 #[derive(Serialize)]
 struct SwarmReport {
     agent_count: usize,
-    success_rate: f64,
     logs: Vec<String>,
     provenance: Vec<openhttpa_proto::AgentMetadata>,
 }
@@ -651,7 +684,7 @@ async fn simulate_swarm(State(_state): State<AppState>) -> impl IntoResponse {
             .await
             .expect("Registry registration failed");
         agents.push(node);
-        logs.push(format!("Registered {} in the mesh (TEE verified)", name));
+        logs.push(format!("Registered {} in the mesh", name));
     }
 
     logs.push("Performing mutual attestation between Agent-0 and Agent-5...".to_string());
@@ -663,39 +696,27 @@ async fn simulate_swarm(State(_state): State<AppState>) -> impl IntoResponse {
                 "✓ Handshake successful: Transcript bound to {}",
                 hex::encode(&session.session.state().id.to_string().as_bytes()[0..8])
             ));
-            logs.push("✓ Mutual attestation verified: Both agents running in TEE".to_string());
+            logs.push("✓ Evidence accepted (simulated, no hardware behind it)".to_string());
         }
         Err(e) => {
             logs.push(format!("✗ Handshake failed: {}", e));
         }
     }
 
-    logs.push("Executing multi-hop tool delegation...".to_string());
-    logs.push("Coordinator -> Worker-3 -> Aggregator".to_string());
-    logs.push("✓ Confidential tunnel established (AES-256-GCM)".to_string());
-    logs.push("✓ Result aggregated: Pi \u{2248} 3.14159 (attested)".to_string());
-
-    // Generate a sample provenance chain for the visualizer
-    let mut provenance = vec![
-        agents[0].metadata().clone(),
-        agents[3].metadata().clone(),
-        agents[7].metadata().clone(),
-    ];
-
-    // Inject mock quotes so the UI shows "Verified"
-    for agent in &mut provenance {
-        agent.last_quote = Some(openhttpa_proto::AttestQuote {
-            quote_type: openhttpa_proto::QuoteType::Mock,
-            format: Default::default(),
-            raw: bytes::Bytes::from_static(b"MOCK_TEE_QUOTE_PROVENANCE_SIMULATION"),
-            qudd: bytes::Bytes::from_static(b"MOCK_QUDD_PROVENANCE_SIMULATION"),
-            collateral_uris: vec![],
-        });
-    }
+    // The two agents that met, each with a quote from the simulated TEE.
+    let provenance = [0, 5]
+        .map(|i| {
+            let mut agent = agents[i].metadata().clone();
+            let request = QuoteRequest {
+                report_data: Sha512::digest(agent.id.as_bytes()).into(),
+            };
+            agent.last_quote = tee.generate_quote(&request).ok();
+            agent
+        })
+        .to_vec();
 
     Json(SwarmReport {
         agent_count: 10,
-        success_rate: 1.0,
         logs,
         provenance,
     })
@@ -750,7 +771,10 @@ async fn a2a_handle(
     session: OpenHttpaSession,
     EncryptedJson(msg): EncryptedJson<serde_json::Value>,
 ) -> impl IntoResponse {
-    info!("Received A2A message: {:?}", msg);
+    info!(
+        "Received A2A message ({} fields)",
+        msg.as_object().map_or(0, |m| m.len())
+    );
     session.seal(
         &serde_json::json!({ "status": "delivered", "response": "Message received by agent" }),
     )
@@ -771,7 +795,7 @@ impl AttestWsHandler for WsChatHandler {
                     match msg {
                         Some(Ok(payload)) => {
                             match &payload {
-                                WsPayload::Text(text) => info!("Broadcast Text: {}", text),
+                                WsPayload::Text(text) => info!("Broadcast Text: {} bytes", text.len()),
                                 WsPayload::Binary(data) => info!("Broadcast Binary: {} bytes", data.len()),
                                 WsPayload::Close => {
                                     info!("WebSocket closed");

@@ -126,7 +126,7 @@ pub struct VaiInput {
 }
 ```
 
-Embedded in `ZkInput.vai_data` for `ZkMode::VerifiedAi`. The ZK guest verifies that the model identified by `model_id` could produce `output_hash` from `input_hash`.
+Embedded in `ZkInput.vai_data` for `ZkMode::VerifiedAi`. The guest binds the three hashes to the session. It does **not** run the model, so the proof does not show that the model produced the output. That rests on the attested server that supplied the hashes.
 
 ### `VaiOutput`
 

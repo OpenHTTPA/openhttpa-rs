@@ -16,11 +16,16 @@ use openhttpa_core::handshake::{
 };
 use openhttpa_core::session::{AttestSession, ReplayStrategy};
 use openhttpa_crypto::pqc::MlDsaKeyPair;
+use openhttpa_headers::transcript::offer_hash;
 use openhttpa_proto::{CipherSuite, ProtocolVersion};
 use openhttpa_tee::TeeProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::AtbRegistry;
+
+/// This form has nothing to negotiate: every client offers exactly this.
+const SUITES: [CipherSuite; 1] = [CipherSuite::X25519MlKem768Aes256GcmSha384];
+const VERSIONS: [ProtocolVersion; 1] = [ProtocolVersion::V2];
 
 /// The client's half. Binary fields are hex.
 #[derive(Debug, Deserialize)]
@@ -103,8 +108,9 @@ impl JsonHandshake<'_> {
             .executor
             .execute_server(
                 &AtHsRequest {
-                    client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
-                    client_versions: &[ProtocolVersion::V2],
+                    client_suites: &SUITES,
+                    client_versions: &VERSIONS,
+                    client_offer: &offer_hash(&SUITES, &VERSIONS),
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &share,

@@ -1,6 +1,5 @@
 use async_graphql::*;
 use openhttpa_aiql::parser::AiqlParser;
-use openhttpa_llm::enclave_inference::EnclaveInferenceEngine;
 
 #[derive(SimpleObject, Clone)]
 pub struct ClarificationPrompt {
@@ -45,11 +44,6 @@ impl AiqlPipeline {
             });
         }
 
-        let engine = EnclaveInferenceEngine::new().expect("Failed to create engine");
-        let llm_result = engine
-            .run_inference(agent_unsealable_payload)
-            .unwrap_or_default();
-
         let threshold = policy
             .as_ref()
             .and_then(|p| p.confidence_threshold)
@@ -70,10 +64,7 @@ impl AiqlPipeline {
                 ],
             })
         } else {
-            IntentStatus::Clear(format!(
-                "AIQL: Translated[{}] via LLM[{}]",
-                agent_unsealable_payload, llm_result
-            ))
+            IntentStatus::Clear(format!("AIQL: Accepted[{}]", agent_unsealable_payload))
         }
     }
 }

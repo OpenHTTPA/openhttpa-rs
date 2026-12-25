@@ -48,3 +48,4 @@ openhttpa-spiffe = { path = "../../crates/openhttpa-spiffe" }
 openhttpa-telemetry = { path = "../../crates/openhttpa-telemetry" }
 hpke.workspace = true
 rand = "0.9"
+tempfile = "3"

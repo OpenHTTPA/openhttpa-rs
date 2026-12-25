@@ -66,6 +66,10 @@ impl AttestTransport for MockTransport {
                         &AtHsRequest {
                             client_suites: &req_hdrs.cipher_suites,
                             client_versions: &req_hdrs.versions,
+                            client_offer: &openhttpa_headers::transcript::offer_hash(
+                                &req_hdrs.cipher_suites,
+                                &req_hdrs.versions,
+                            ),
                             client_random: &client_random,
                             client_challenge: &client_challenge_fixed,
                             client_share: &client_share,
@@ -130,17 +134,24 @@ impl AttestTransport for MockTransport {
                     .to_str()
                     .unwrap();
                 let session = self.sessions.get(base_id_str).unwrap();
-                let request = openhttpa_headers::decode_attest_ticket(&request.headers)
+                let number = openhttpa_headers::decode_attest_ticket(&request.headers)
                     .unwrap()
                     .nonce;
+                let body = openhttpa_transport::connection::to_bytes(request.body, 65536)
+                    .await
+                    .unwrap();
+                let sealed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let ciphertext = hex::decode(sealed["ciphertext"].as_str().unwrap()).unwrap();
+                let call = session.open_request(number, ciphertext).unwrap();
+                let call: serde_json::Value = serde_json::from_slice(&call).unwrap();
                 let res_body = json!({
                     "jsonrpc": "2.0",
-                    "id": "1",
+                    "id": call["id"],
                     "result": { "status": "success" }
                 });
                 let plaintext = serde_json::to_vec(&res_body).unwrap();
 
-                let (nonce, data) = session.seal_response(request, &plaintext).unwrap();
+                let (nonce, data) = session.seal_response(number, &plaintext).unwrap();
                 return Ok(TransportResponse {
                     status: http::StatusCode::OK,
                     headers: http::HeaderMap::new(),
@@ -195,8 +206,7 @@ async fn test_mcp_e2e_flow() {
     let mcp_client = OpenHttpaMcpClient::new_from_client(client);
     let res = mcp_client.call_tool("mock_tool", json!({})).await;
 
-    // The client implementation currently returns a mock success in our stub.
-    assert!(res.is_ok(), "MCP flow failed: {:?}", res.err());
+    assert_eq!(res.unwrap(), json!({ "status": "success" }));
 }
 
 #[tokio::test]

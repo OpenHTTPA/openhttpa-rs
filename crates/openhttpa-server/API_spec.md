@@ -51,7 +51,7 @@ Axum extractor that retrieves the session from the state's `AtbRegistry` using t
 - **`inner(&self) -> &AttestSession`**: Accesses the underlying `AttestSession`.
 - **`transcript_hash(&self) -> Result<[u8; 48], StatusCode>`**: Fetches the handshake transcript hash.
 - **`seal<T: serde::Serialize>(&self, value: &T) -> Result<Response, Response>`**: Encrypts and serializes a value into a hex-encoded JSON body response (`{"ciphertext": "..."}`) bound to the session.
-- **`seal_stream<St, T>(self, stream: St) -> Response`**: Wraps a stream of serializable data into an authenticated, chunk-encrypted stream (`application/x-openhttpa-stream`).
+- **`seal_stream<St, T>(self, stream: St) -> Response`**: Encrypts a stream of values, one JSON value per line (`application/x-openhttpa-stream`). Frames leave at fixed intervals and don't show where a value ends ([ADR-009](../../docs/adr/ADR-009-offer-binding-and-padding.md)).
 
 ### `EncryptedJson<T>` (Struct)
 
@@ -81,7 +81,7 @@ Each frame in a streaming request or response uses the following wire layout:
 
 - **Last + length**: The highest bit marks the last frame. The other 31 bits are the number of bytes in `Ciphertext`, including the 16-byte tag.
 - **Counter**: Monotonic counter value used for nonce construction via `write_iv XOR counter`.
-- **Ciphertext**: AEAD-encrypted plaintext including the authentication tag.
+- **Ciphertext**: AEAD-encrypted plaintext, padded to a multiple of 2048 bytes, including the authentication tag.
 - **AAD**: `"openhttpa:" + base_id + request number + chain + last`, see [ADR-008](../../docs/adr/ADR-008-bound-responses-and-streams.md). Changing, dropping or cutting off frames is an error.
 - **Content-Type**: `application/x-openhttpa-stream`
 

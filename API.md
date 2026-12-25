@@ -59,6 +59,10 @@ Handshake headers are readable by whoever terminates the outer TLS connection. T
 or application data. `Attest-Encrypted-Hello` was removed and has no meaning
 ([ADR-007](docs/adr/ADR-007-encrypted-hello.md)).
 
+#### Transcript
+
+Both ends hash the nonces, the key shares, the chosen suite and version, and everything the client offered. If someone removes a suite from the offer, the handshake fails ([ADR-009](docs/adr/ADR-009-offer-binding-and-padding.md)). All implementations use `openhttpa_headers::transcript`.
+
 ### Phase 3: Attest Secret Provisioning (`AtSP`)
 
 Optional phase to deliver long-term secrets to the client inside the established session.
@@ -89,11 +93,17 @@ last (1 bit) ‖ length (31 bits) ‖ BE_u64(counter) ‖ ciphertext (length byt
 
 The AAD of a frame is the response AAD ‖ `chain` ‖ `last` (one byte, 0 or 1). `chain` is 48 zero bytes for the first frame, then `SHA-384(chain ‖ ciphertext)`. A stream ends with a frame that has `last` set. A receiver MUST report an error if the stream stops before that frame or continues after it.
 
+The plaintext of each frame is padded with `0x80` and zeros to the next multiple of 2048 bytes. A receiver MUST refuse a frame that is not padded this way.
+
+A stream carries bytes, and frames can cut them anywhere. A sender SHOULD send one frame every 50 ms, with padding only if there is no data, until the stream has lasted a whole number of seconds, and SHOULD send data at once only when 64 KiB are waiting. Frames then don't show the length, number or timing of a model's tokens ([ADR-009](docs/adr/ADR-009-offer-binding-and-padding.md)). `OpenHttpaSession::seal_stream` writes one JSON value per line.
+
 #### WebSockets
 
 The upgrade is a trusted request with `Attest-Base-ID` and `Attest-Ticket`. Browsers can't set headers on a WebSocket, so they offer the subprotocols `openhttpa` and `openhttpa.ticket.<base_id>.<ticket in base64url without padding>`, and the server selects `openhttpa`.
 
 Each connection has its own keys, from `HKDF-SHA384(salt = BE_u64(request number), ikm = master_secret)`. Frame counters start at 1 and are consecutive in each direction. A receiver closes the connection when one is missing or repeated. The WebSocket close itself is not authenticated.
+
+The plaintext of a frame is a list of messages, each `kind (0 = text, 1 = binary) ‖ BE_u32(length) ‖ payload`. The list can be empty. It is padded like a stream frame. From its first message the server sends one frame every 50 ms, until a second has passed without messages.
 
 ### Phase 5: Session Resumption
 

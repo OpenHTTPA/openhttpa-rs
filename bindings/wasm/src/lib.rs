@@ -42,6 +42,8 @@ use ml_kem::{
     kem::{Kem, KeyExport},
 };
 use openhttpa_headers::record;
+use openhttpa_headers::transcript::{Transcript, offer_hash};
+use openhttpa_proto::{CipherSuite, ProtocolVersion};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use wasm_bindgen::prelude::*;
@@ -261,7 +263,9 @@ fn seal_ws(base_id: &str, kind: u8, plaintext: &[u8]) -> Result<Vec<u8>, JsValue
         ws.sent.set(counter);
 
         let nonce = record_nonce(&ws.keys.client_write_iv, counter);
-        let data = [&[kind], plaintext].concat();
+        let mut messages = Vec::new();
+        record::push_message(&mut messages, kind, plaintext).map_err(js_err)?;
+        let data = record::pad(&messages);
         let ciphertext = Aes256Gcm::new_from_slice(&ws.keys.client_write_key)
             .map_err(js_err)?
             .encrypt(
@@ -276,11 +280,12 @@ fn seal_ws(base_id: &str, kind: u8, plaintext: &[u8]) -> Result<Vec<u8>, JsValue
     })
 }
 
-/// Open a WebSocket frame. Text comes back as is, binary data hex-encoded.
+/// Open a WebSocket frame and return its messages: none if it is only filler.
+/// Text comes back as is, binary data hex-encoded.
 ///
 /// Fails if a frame was dropped, repeated or reordered on the way.
 #[wasm_bindgen]
-pub fn openhttpa_unseal_ws(base_id: &str, frame: &[u8]) -> Result<String, JsValue> {
+pub fn openhttpa_unseal_ws(base_id: &str, frame: &[u8]) -> Result<Vec<String>, JsValue> {
     with_session(base_id, |s| {
         let ws = s.ws.as_ref().ok_or_else(|| js_err("no open WebSocket"))?;
         let counter = ws.received.get() + 1;
@@ -299,11 +304,14 @@ pub fn openhttpa_unseal_ws(base_id: &str, frame: &[u8]) -> Result<String, JsValu
             )
             .map_err(js_err)?;
         ws.received.set(counter);
-        match plaintext.split_first() {
-            Some((&WS_TEXT, text)) => String::from_utf8(text.to_vec()).map_err(js_err),
-            Some((&WS_BINARY, data)) => Ok(hex::encode(data)),
+        let plaintext = record::unpad(plaintext).map_err(js_err)?;
+        let messages = record::messages(&plaintext).map_err(js_err)?;
+        let decode = |(kind, payload): (u8, &[u8])| match kind {
+            WS_TEXT => String::from_utf8(payload.to_vec()).map_err(js_err),
+            WS_BINARY => Ok(hex::encode(payload)),
             _ => Err(js_err("unknown message type")),
-        }
+        };
+        messages.into_iter().map(decode).collect()
     })
 }
 
@@ -399,48 +407,23 @@ pub fn openhttpa_derive_session(server_json: &str) -> Result<String, JsValue> {
     // Hardened Transcript Verification (M-01)
     // The client MUST recompute the transcript hash from its own view of parameters
     // and compare it with the server's provided hash before deriving keys.
-    let mut hasher = sha2::Sha384::new();
-
-    // 1. Client Random
-    hasher.update((state.client_random.len() as u64).to_be_bytes());
-    hasher.update(state.client_random);
-
-    // 2. Client Challenge (Hardened: 48 bytes)
-    // Use the random challenge generated during initiation.
-    hasher.update((state.client_challenge.len() as u64).to_be_bytes());
-    hasher.update(state.client_challenge);
-
-    // 3. Client Key Share (ECDHE)
-    hasher.update((state.ecdhe_public_bytes.len() as u64).to_be_bytes());
-    hasher.update(state.ecdhe_public_bytes);
-
-    // 4. Client Key Share (ML-KEM EK)
-    hasher.update((state.ek_bytes.len() as u64).to_be_bytes());
-    hasher.update(&state.ek_bytes);
-
-    // 5. Server Random
-    hasher.update((server_random_bytes.len() as u64).to_be_bytes());
-    hasher.update(server_random_bytes);
-
-    // 6. Server Key Share (ECDHE)
-    hasher.update((server_ecdhe_pub_bytes.len() as u64).to_be_bytes());
-    hasher.update(server_ecdhe_pub_bytes);
-
-    // 7. Server Key Share (ML-KEM CT)
-    hasher.update((ct_bytes.len() as u64).to_be_bytes());
-    hasher.update(&ct_bytes);
-
-    // 8. Server Key Share (ML-KEM Public)
-    hasher.update((server_mlkem_ek_bytes.len() as u64).to_be_bytes());
-    hasher.update(&server_mlkem_ek_bytes);
-
-    // 9. Negotiated Cipher Suite (2 bytes: X25519_MLKEM768_AES256GCM_SHA384 = 0x0001)
-    hasher.update(1u16.to_be_bytes());
-
-    // 10. Negotiated Protocol Version (1 byte: V2 = 0x02)
-    hasher.update([0x02]);
-
-    let calculated_transcript = hasher.finalize();
+    let suite = CipherSuite::X25519MlKem768Aes256GcmSha384;
+    let version = ProtocolVersion::V2;
+    let calculated_transcript = Transcript {
+        client_random: &state.client_random,
+        challenge: &state.client_challenge,
+        client_ecdhe: &state.ecdhe_public_bytes,
+        client_mlkem: &state.ek_bytes,
+        server_random: &server_random_bytes,
+        server_ecdhe: &server_ecdhe_pub_bytes,
+        mlkem_ciphertext: &ct_bytes,
+        server_mlkem: &server_mlkem_ek_bytes,
+        suite,
+        version,
+        // The JSON handshake always offers just these.
+        offer: &offer_hash(&[suite], &[version]),
+    }
+    .hash();
     if calculated_transcript.as_slice() != transcript_bytes.as_slice() {
         return Err(JsValue::from_str(&format!(
             "handshake transcript mismatch! potential MITM or server error.\nExpected: {}\nReceived: {}",
@@ -772,7 +755,7 @@ pub fn openhttpa_seal_chunk(
             .encrypt(
                 GcmNonce::from_slice(&record_nonce(&s.keys.client_write_iv, counter)),
                 Payload {
-                    msg: plaintext.as_bytes(),
+                    msg: &record::pad(plaintext.as_bytes()),
                     aad: &record::frame_aad(base_id, request, &prev, last),
                 },
             )
@@ -812,7 +795,8 @@ pub fn openhttpa_unseal_chunk(
             .map_err(js_err)?
             .ok_or_else(|| JsValue::from_str("incomplete frame"))?;
         let aad = record::frame_aad(base_id, request, &prev, frame.last);
-        let plaintext = open_record(s, frame.counter, &aad, &frame.ciphertext)?;
+        let padded = open_record(s, frame.counter, &aad, &frame.ciphertext)?;
+        let plaintext = record::unpad(padded).map_err(js_err)?;
         serde_wasm_bindgen::to_value(&serde_json::json!({
             "plaintext": String::from_utf8(plaintext).map_err(js_err)?,
             "next_hash": hex::encode(chain_hash(&prev, &frame.ciphertext)),

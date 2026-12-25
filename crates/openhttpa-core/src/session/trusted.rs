@@ -4,7 +4,10 @@
 //! Sealing and opening of trusted bodies and streams (ADR-008).
 
 use openhttpa_crypto::aead::{AeadAlgorithm, AeadKey, AeadNonce};
-use openhttpa_headers::record::{FrameDecoder, StreamFrame, frame_aad, request_aad, response_aad};
+use openhttpa_headers::record::{
+    BULK_BYTES, FRAME_INTERVAL, FRAMES_PER_BURST, FrameDecoder, StreamFrame, frame_aad, pad,
+    request_aad, response_aad, unpad,
+};
 use sha2::Digest as _;
 
 use super::{AttestSession, SessionError};
@@ -245,7 +248,7 @@ impl StreamSealer {
     /// frame.
     pub fn seal(&mut self, plaintext: &[u8], last: bool) -> Result<Vec<u8>, SessionError> {
         let aad = self.0.aad(last);
-        let (counter, ciphertext) = self.0.session.seal_as(self.0.side, &aad, plaintext)?;
+        let (counter, ciphertext) = self.0.session.seal_as(self.0.side, &aad, &pad(plaintext))?;
         self.0.advance(&ciphertext);
         let frame = StreamFrame {
             counter,
@@ -255,8 +258,13 @@ impl StreamSealer {
         Ok(frame.encode()?)
     }
 
-    /// Encrypt every chunk of `chunks` and end the stream after the last one.
-    /// An error in `chunks` ends the output with that error, which the other
+    /// Seal a byte stream. How `chunks` is divided is not preserved, and the
+    /// frames don't show it: they go out at fixed intervals ([`FRAME_INTERVAL`])
+    /// with filler when there is no data, until the stream has ended and its
+    /// duration is a full second. Only data beyond [`BULK_BYTES`] goes out at
+    /// once.
+    ///
+    /// An error in `chunks` ends the stream without a last frame, which the other
     /// end sees as a truncated stream.
     pub fn seal_all<S, E>(
         self,
@@ -266,19 +274,69 @@ impl StreamSealer {
         S: futures::Stream<Item = Result<bytes::Bytes, E>>,
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        use futures::StreamExt as _;
-        let state = Some((self, Box::pin(chunks)));
-        futures::stream::unfold(state, |state| async move {
-            let (mut sealer, mut chunks) = state?;
-            let (frame, more) = match chunks.next().await {
-                Some(Ok(chunk)) => (sealer.seal(&chunk, false), true),
-                None => (sealer.seal(b"", true), false),
-                Some(Err(e)) => return Some((Err(std::io::Error::other(e)), None)),
+        let paced = Paced {
+            sealer: self,
+            chunks: Box::pin(chunks),
+            waiting: bytes::BytesMut::new(),
+            ticks: None,
+            sent: 0,
+            ended: false,
+        };
+        futures::stream::unfold(Some(paced), |paced| async move {
+            let mut paced = paced?;
+            let (item, last) = match paced.next_frame().await {
+                Ok((frame, last)) => (Ok(frame.into()), last),
+                Err(e) => (Err(e), true),
             };
-            let more = more && frame.is_ok();
-            let item = frame.map(bytes::Bytes::from).map_err(std::io::Error::other);
-            Some((item, more.then_some((sealer, chunks))))
+            Some((item, (!last).then_some(paced)))
         })
+    }
+}
+
+/// The state of [`StreamSealer::seal_all`].
+struct Paced<S> {
+    sealer: StreamSealer,
+    chunks: std::pin::Pin<Box<S>>,
+    waiting: bytes::BytesMut,
+    /// Created on first use, which is inside the runtime.
+    ticks: Option<tokio::time::Interval>,
+    sent: u32,
+    ended: bool,
+}
+
+impl<S, E> Paced<S>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>>,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    /// The next frame, and whether it is the last.
+    async fn next_frame(&mut self) -> Result<(Vec<u8>, bool), std::io::Error> {
+        use futures::StreamExt as _;
+        let ticks = self.ticks.get_or_insert_with(|| {
+            let mut ticks = tokio::time::interval(FRAME_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticks
+        });
+        let last = loop {
+            if self.waiting.len() >= BULK_BYTES {
+                break false;
+            }
+            tokio::select! {
+                biased;
+                _ = ticks.tick() => {
+                    self.sent = self.sent.wrapping_add(1);
+                    break self.ended && self.sent.is_multiple_of(FRAMES_PER_BURST);
+                }
+                chunk = self.chunks.next(), if !self.ended => match chunk {
+                    Some(Ok(chunk)) => self.waiting.extend_from_slice(&chunk),
+                    Some(Err(e)) => return Err(std::io::Error::other(e)),
+                    None => self.ended = true,
+                },
+            }
+        };
+        let data = self.waiting.split_to(self.waiting.len().min(BULK_BYTES));
+        let frame = self.sealer.seal(&data, last);
+        Ok((frame.map_err(std::io::Error::other)?, last))
     }
 }
 
@@ -305,10 +363,10 @@ impl StreamOpener {
         // The stream ends if opening fails, so the chain may advance first.
         self.chain.advance(&frame.ciphertext);
         let chain = &self.chain;
-        chain
+        let padded = chain
             .session
-            .open_as(chain.side, frame.counter, &aad, frame.ciphertext)
-            .map(Some)
+            .open_as(chain.side, frame.counter, &aad, frame.ciphertext)?;
+        Ok(Some(unpad(padded)?))
     }
 
     /// Decrypt `body`. The output ends with an error, once, if a frame is not
@@ -342,5 +400,73 @@ impl StreamOpener {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt as _;
+    use std::time::Duration;
+
+    /// (time, length, last) of every frame: all that the network sees.
+    async fn on_the_wire(chunks: Vec<(u64, &'static str)>) -> (Vec<(u128, usize, bool)>, Vec<u8>) {
+        let session = super::super::tests::attested_session();
+        let start = tokio::time::Instant::now();
+        let source = futures::stream::iter(chunks).then(|(delay, text)| async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(text.as_bytes()))
+        });
+        let sealed = StreamSealer::new(session.clone(), Side::Server, 1).seal_all(source);
+        let frames: Vec<_> = sealed
+            .map(|frame| (start.elapsed().as_millis(), frame.unwrap()))
+            .collect()
+            .await;
+        let seen = frames
+            .iter()
+            .map(|(at, frame)| (*at, frame.len(), frame[0] & 0x80 != 0))
+            .collect();
+        let body =
+            futures::stream::iter(frames.into_iter().map(|(_, f)| Ok::<_, std::io::Error>(f)));
+        let text = StreamOpener::new(session, Side::Client, 1)
+            .open_all(body)
+            .map(|chunk| chunk.unwrap().to_vec())
+            .concat()
+            .await;
+        (seen, text)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_do_not_show_how_many_tokens_there_were_or_when() {
+        let (few, text) = on_the_wire(vec![(700, "antidisestablishmentarianism")]).await;
+        assert_eq!(text, b"antidisestablishmentarianism");
+        let (many, text) = on_the_wire(vec![(13, "a"); 60]).await;
+        assert_eq!(text, b"a".repeat(60));
+        assert_eq!(few, many);
+        assert_eq!(few.len(), 20);
+        assert!(few.iter().enumerate().all(|(i, f)| f.0 == i as u128 * 50));
+        assert_eq!(few.iter().filter(|f| f.2).count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bulk_data_is_not_slowed_down() {
+        let megabyte: &'static str = Box::leak("x".repeat(1 << 20).into_boxed_str());
+        let (seen, text) = on_the_wire(vec![(0, megabyte); 40]).await;
+        assert_eq!(text.len(), 40 << 20);
+        // At 64 KiB per interval this would take half a minute.
+        assert!(seen.last().unwrap().0 < 1000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_source_leaves_the_stream_without_a_last_frame() {
+        let session = super::super::tests::attested_session();
+        let source = futures::stream::iter([Ok(bytes::Bytes::from("a")), Err("broken")]);
+        let sealed: Vec<_> = StreamSealer::new(session, Side::Server, 1)
+            .seal_all(source)
+            .collect()
+            .await;
+        let (end, frames) = sealed.split_last().unwrap();
+        assert!(end.is_err());
+        assert!(frames.iter().all(|f| f.as_ref().unwrap()[0] & 0x80 == 0));
     }
 }

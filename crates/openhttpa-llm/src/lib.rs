@@ -46,7 +46,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod client;
-pub mod enclave_inference;
 pub mod types;
 
 pub use client::ConfidentialLlmClient;

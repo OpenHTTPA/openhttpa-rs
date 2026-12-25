@@ -87,7 +87,10 @@ async function run() {
   );
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => ws.send(openhttpa_seal_ws(baseId, 'hello'));
-  ws.onmessage = (e) => console.log(openhttpa_unseal_ws(baseId, new Uint8Array(e.data)));
+  ws.onmessage = (e) => {
+    // A frame holds any number of messages. Many hold none, to hide the timing.
+    for (const text of openhttpa_unseal_ws(baseId, new Uint8Array(e.data))) console.log(text);
+  };
 }
 ```
 
@@ -106,7 +109,7 @@ it verified before you trust the server.
 | `openhttpa_seal_chunk(...)`, `openhttpa_unseal_chunk(...)`                       | One frame of a stream. A response is complete only after a frame with `last`.            |
 | `openhttpa_ws_open(base_id, path, query, host)`                                  | Prepares a WebSocket and returns the subprotocols to open it with.                       |
 | `openhttpa_seal_ws(base_id, text)`, `openhttpa_seal_ws_binary(base_id, bytes)`   | Encrypts a WebSocket message.                                                            |
-| `openhttpa_unseal_ws(base_id, frame)`                                            | Decrypts a WebSocket frame. Fails if one was dropped, repeated or reordered.             |
+| `openhttpa_unseal_ws(base_id, frame)`                                            | Returns the messages in a frame, often none. Fails if one was dropped or reordered.      |
 
 ## Why Wasm?
 

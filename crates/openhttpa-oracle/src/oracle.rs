@@ -30,6 +30,10 @@ pub struct OracleResponse {
     pub zk_receipt: Option<Vec<u8>>,
 }
 
+/// Azure's platform endpoint. It hands out VM configuration and credentials,
+/// but its address is a public one.
+const AZURE_WIRE_SERVER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(168, 63, 129, 16);
+
 /// Validates a parsed URL against a comprehensive SSRF block list.
 ///
 /// # Blocked ranges
@@ -52,10 +56,20 @@ fn is_blocked_ipv4(v4: std::net::Ipv4Addr, allow_explicit_localhost: bool) -> bo
     let is_172_16 = a == 172 && (16..=31).contains(&b);
     let is_192_168 = a == 192 && b == 168;
     let is_link_local = a == 169 && b == 254;
-    let is_unspecified = v4 == std::net::Ipv4Addr::UNSPECIFIED;
+    let is_unspecified = a == 0;
     let is_cgnat = a == 100 && (64..=127).contains(&b);
+    // Multicast, reserved and broadcast.
+    let is_not_unicast = a >= 224;
 
-    is_loopback || is_10 || is_172_16 || is_192_168 || is_link_local || is_unspecified || is_cgnat
+    is_loopback
+        || is_10
+        || is_172_16
+        || is_192_168
+        || is_link_local
+        || is_unspecified
+        || is_cgnat
+        || is_not_unicast
+        || v4 == AZURE_WIRE_SERVER
 }
 
 fn is_blocked_ip(ip: std::net::IpAddr, allow_explicit_localhost: bool) -> bool {
@@ -65,12 +79,17 @@ fn is_blocked_ip(ip: std::net::IpAddr, allow_explicit_localhost: bool) -> bool {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return is_blocked_ipv4(mapped_v4, allow_explicit_localhost);
             }
+            // NAT64 (64:ff9b::/96) reaches the IPv4 address in the last 32 bits.
+            if let [0x64, 0xff9b, 0, 0, 0, 0, _, _] = v6.segments() {
+                let [.., a, b, c, d] = v6.octets();
+                return is_blocked_ipv4(std::net::Ipv4Addr::new(a, b, c, d), false);
+            }
             let is_loopback = v6 == std::net::Ipv6Addr::LOCALHOST;
             let is_unspecified = v6 == std::net::Ipv6Addr::UNSPECIFIED;
             let segments = v6.segments();
             let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
             let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
-            is_loopback || is_unspecified || is_link_local || is_unique_local
+            is_loopback || is_unspecified || is_link_local || is_unique_local || v6.is_multicast()
         }
     }
 }
@@ -109,32 +128,34 @@ fn validate_url_for_ssrf(url: &reqwest::Url) -> Result<(), OracleError> {
     Ok(())
 }
 
+/// A client for one fetch. It follows no redirects, and for a domain name it
+/// connects only to `pinned`: resolving the name again could give an address
+/// that was never checked (DNS rebinding).
+///
+/// HTTP is refused by [`OracleNode::fetch_and_prove`], not here, because debug
+/// builds allow it for 127.0.0.1.
+fn http_client(pinned: Option<(&str, &[std::net::SocketAddr])>) -> reqwest::Result<Client> {
+    let mut builder = Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        // A proxy would resolve the name itself.
+        .no_proxy()
+        .user_agent("OPENHTTPA-Oracle/1.0 (Confidential TEE Node)")
+        .min_tls_version(reqwest::tls::Version::TLS_1_2);
+    if let Some((domain, addrs)) = pinned {
+        builder = builder.resolve_to_addrs(domain, addrs);
+    }
+    builder.build()
+}
+
 /// Represents the `OpenHTTPA` Web3 Oracle Node.
 pub struct OracleNode {
-    http_client: Client,
     tee_provider: Arc<dyn TeeProvider>,
 }
 
 impl OracleNode {
     pub fn new(tee_provider: Arc<dyn TeeProvider>) -> Self {
-        // Build a hardened HTTP client:
-        // - Enforce HTTPS-only for Web2 fetches (except local testing).
-        // - Set a 10s timeout for network operations.
-        // - Disable insecure TLS versions (enforce TLS 1.2+).
-        let http_client = Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("OPENHTTPA-Oracle/1.0 (Confidential TEE Node)")
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            // Note: .https_only(true) prevents all HTTP. To allow local HTTP in
-            // debug/test builds, we handle scheme validation in fetch_and_prove.
-            .build()
-            .expect("failed to build hardened http client");
-
-        Self {
-            http_client,
-            tee_provider,
-        }
+        Self { tee_provider }
     }
 
     /// Fetches data from a Web2 API, generates a TEE quote bound to the transcript hash,
@@ -173,14 +194,14 @@ impl OracleNode {
             ));
         }
 
-        // Resolve DNS hostnames and verify every resolved IP is non-private to
-        // mitigate DNS rebinding / internal-service SSRF.
-        if let Some(url::Host::Domain(domain)) = parsed_url.host() {
+        // Resolve a hostname once, check every address, and connect only to those.
+        let http_client = if let Some(url::Host::Domain(domain)) = parsed_url.host() {
             let port = parsed_url.port_or_known_default().unwrap_or(443);
-            let addrs = tokio::net::lookup_host((domain, port))
+            let addrs: Vec<_> = tokio::net::lookup_host((domain, port))
                 .await
-                .map_err(|e| OracleError::TeeError(format!("DNS resolution failed: {e}")))?;
-            for addr in addrs {
+                .map_err(|e| OracleError::TeeError(format!("DNS resolution failed: {e}")))?
+                .collect();
+            for addr in &addrs {
                 if is_blocked_ip(addr.ip(), is_explicit_localhost) {
                     return Err(OracleError::TeeError(
                         "SSRF blocked: resolved destination IP is in a private or reserved range"
@@ -188,10 +209,13 @@ impl OracleNode {
                     ));
                 }
             }
-        }
+            http_client(Some((domain, &addrs)))?
+        } else {
+            http_client(None)?
+        };
 
         // 2. Fetch data from Web2 with a strict response size cap (10 MiB) to prevent OOM DoS.
-        let mut resp = self.http_client.get(url).send().await?;
+        let mut resp = http_client.get(parsed_url).send().await?;
         if let Some(len) = resp.content_length()
             && len > MAX_ORACLE_RESPONSE_BYTES as u64
         {
@@ -449,5 +473,44 @@ mod tests {
     fn oracle_error_display_zk_error() {
         let err = OracleError::ZkError("proof generation failed".to_owned());
         assert!(err.to_string().contains("proof generation failed"));
+    }
+
+    #[test]
+    fn platform_and_translated_addresses_are_blocked() {
+        for ip in [
+            "168.63.129.16",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::ffff:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "ff02::1",
+        ] {
+            assert!(is_blocked_ip(ip.parse().unwrap(), true), "{ip}");
+        }
+        for ip in ["1.1.1.1", "2606:4700::1111", "64:ff9b::1.1.1.1"] {
+            assert!(!is_blocked_ip(ip.parse().unwrap(), false), "{ip}");
+        }
+    }
+
+    /// The name does not exist in DNS, so the request can only succeed by
+    /// using the pinned address instead of resolving again.
+    #[tokio::test]
+    async fn the_client_connects_to_the_checked_address() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 1024]).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\npinned")
+                .await;
+        });
+        let client = http_client(Some(("rebind.invalid", &[addr]))).unwrap();
+        let url = format!("http://rebind.invalid:{}/", addr.port());
+        let body = client.get(url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "pinned");
     }
 }

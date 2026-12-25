@@ -14,6 +14,7 @@ use openhttpa_core::handshake::ClientKeyShare;
 use openhttpa_core::session::{AttestSession, Side, StreamOpener, StreamSealer};
 use openhttpa_crypto::key_exchange::HybridKemPair;
 use openhttpa_headers::record::STREAM_CONTENT_TYPE;
+use openhttpa_headers::transcript::{Transcript, offer_hash};
 use openhttpa_proto::{CipherSuite, ProtocolVersion};
 use openhttpa_tee::{QuoteRequest, provider::TeeProvider};
 use openhttpa_transport::connection::{AttestTransport, TransportRequest};
@@ -216,54 +217,26 @@ impl OpenHttpaClient {
 
         let server_random = validate_server_params(&resp_hdrs, self.cipher_suite)?;
 
-        // 5. Compute transcript hash (M-01).
-        // Must match AtHsExecutor::execute_server: canonical length-prefixed fields.
-        let mut hasher = sha2::Sha384::new();
-
-        // 1. Client Random
-        hasher.update((client_random.len() as u64).to_be_bytes());
-        hasher.update(client_random);
-
-        // 2. Client Challenge (Hardened: 48 bytes to match server)
+        // 5. Compute the transcript hash (M-01) from this client's own values.
         let mut challenge_bytes = [0u8; 48];
         if let Some(c) = challenge.as_deref() {
             let len = c.len().min(48);
             challenge_bytes[..len].copy_from_slice(&c[..len]);
         }
-        hasher.update((challenge_bytes.len() as u64).to_be_bytes());
-        hasher.update(challenge_bytes);
-
-        // 3. Client Key Share (ECDHE)
-        hasher.update((client_share.ecdhe_public.len() as u64).to_be_bytes());
-        hasher.update(&client_share.ecdhe_public);
-
-        // 4. Client Key Share (ML-KEM)
-        hasher.update((client_share.mlkem_public.len() as u64).to_be_bytes());
-        hasher.update(&client_share.mlkem_public);
-
-        // 5. Server Random
-        hasher.update((server_random.len() as u64).to_be_bytes());
-        hasher.update(server_random);
-
-        // 6. Server Key Share (ECDHE)
-        hasher.update((server_share.ecdhe_public.len() as u64).to_be_bytes());
-        hasher.update(&server_share.ecdhe_public);
-
-        // 7. Server Key Share (ML-KEM CT)
-        hasher.update((server_share.mlkem_ciphertext.len() as u64).to_be_bytes());
-        hasher.update(&server_share.mlkem_ciphertext);
-
-        // 8. Server Key Share (ML-KEM Public)
-        hasher.update((server_share.mlkem_public.len() as u64).to_be_bytes());
-        hasher.update(&server_share.mlkem_public);
-
-        // 9. Negotiated Cipher Suite (2 bytes)
-        hasher.update(resp_hdrs.cipher_suite.numeric_id().to_be_bytes());
-
-        // 10. Negotiated Protocol Version (1 byte)
-        hasher.update([resp_hdrs.version.numeric_id()]);
-
-        let transcript_hash = hasher.finalize().to_vec();
+        let transcript_hash = Transcript {
+            client_random: &client_random,
+            challenge: &challenge_bytes,
+            client_ecdhe: &client_share.ecdhe_public,
+            client_mlkem: &client_share.mlkem_public,
+            server_random: &server_random,
+            server_ecdhe: &server_share.ecdhe_public,
+            mlkem_ciphertext: &server_share.mlkem_ciphertext,
+            server_mlkem: &server_share.mlkem_public,
+            suite: resp_hdrs.cipher_suite,
+            version: resp_hdrs.version,
+            offer: &offer_hash(&[self.cipher_suite], OFFERED_VERSIONS),
+        }
+        .hash();
 
         // 5.5 Verify ML-DSA PQC Signature if server_identity_pub is pinned.
         self.verify_pqc_server_sig(&resp_hdrs, &transcript_hash)?;

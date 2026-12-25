@@ -66,6 +66,56 @@ mod tsm {
     }
 }
 
+/// Where the kernel (6.16 or later) lets root read and extend `RTMR3`.
+#[cfg(feature = "tdx")]
+const RTMR3: &str = "/sys/class/misc/tdx_guest/measurements/rtmr3:sha384";
+
+/// Measure the model at `path` into `RTMR3`, so that every later quote names it
+/// (ADR-010). Returns its [`crate::model::model_digest`].
+///
+/// Call it before loading the model, and load exactly the files it read. They
+/// must be out of the host's reach by then: in memory (tmpfs), or on a disk with
+/// integrity protection. The host can change an ordinary disk after this.
+///
+/// A register can't be reset without a restart of the guest. Calling this again
+/// for the same model changes nothing. For another model it is an error.
+///
+/// # Errors
+/// [`TeeProviderError::NotAvailable`] if the kernel doesn't offer the register,
+/// and [`TeeProviderError::Config`] if something else was measured into it or the
+/// model can't be read.
+#[cfg(feature = "tdx")]
+pub fn measure_model(path: &std::path::Path) -> Result<[u8; 48], TeeProviderError> {
+    measure_model_into(std::path::Path::new(RTMR3), path)
+}
+
+#[cfg(feature = "tdx")]
+fn measure_model_into(
+    rtmr3: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<[u8; 48], TeeProviderError> {
+    let register = || {
+        std::fs::read(rtmr3)
+            .map_err(|e| TeeProviderError::NotAvailable(format!("{}: {e}", rtmr3.display())))
+    };
+    let before = register()?;
+    let digest = crate::model::model_digest(path)
+        .map_err(|e| TeeProviderError::Config(format!("model: {e}")))?;
+    let expected = crate::model::rtmr3_with_model(&digest);
+    if before == [0; 48] {
+        std::fs::write(rtmr3, digest)
+            .map_err(|e| TeeProviderError::NotAvailable(format!("{}: {e}", rtmr3.display())))?;
+    }
+    // Also catches another process that measured something at the same time.
+    if register()? != expected {
+        return Err(TeeProviderError::Config(
+            "RTMR3 already holds another measurement; restart the guest to serve another model"
+                .to_owned(),
+        ));
+    }
+    Ok(digest)
+}
+
 /// TDX attestation provider.
 pub struct TdxTeeProvider;
 
@@ -142,5 +192,21 @@ mod tests {
     fn missing_tsm_interface_is_an_error() {
         let missing = std::path::Path::new("/nonexistent/tsm/report");
         assert!(tsm::tdx_quote(missing, &[7u8; 64]).is_err());
+    }
+
+    /// `tests/integration/tests/tee_hardware.rs` covers the real register.
+    #[test]
+    fn a_register_with_another_measurement_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rtmr3, model) = (dir.path().join("rtmr3"), dir.path().join("m.gguf"));
+        std::fs::write(&model, "weights").unwrap();
+        assert!(measure_model_into(&rtmr3, &model).is_err(), "no register");
+
+        let digest = crate::model::model_digest(&model).unwrap();
+        std::fs::write(&rtmr3, crate::model::rtmr3_with_model(&digest)).unwrap();
+        assert_eq!(measure_model_into(&rtmr3, &model).unwrap(), digest);
+
+        std::fs::write(&model, "other weights").unwrap();
+        assert!(measure_model_into(&rtmr3, &model).is_err());
     }
 }

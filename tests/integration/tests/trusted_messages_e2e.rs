@@ -5,6 +5,7 @@
 //! streams after the handshake: reorder, withhold, cut short, redirect, replay.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::response::IntoResponse as _;
 use axum::routing::{get, post};
@@ -292,7 +293,7 @@ async fn streams_of_many_chunks_work_and_leave_the_session_usable() {
             .trusted_request_streaming(&s, "POST", "/count", body(&["a"; 50]))
             .await
             .unwrap();
-        assert_eq!(read_all(r).await.unwrap(), b"50");
+        assert_eq!(read_all(r).await.unwrap(), b"50\n");
     }
     let got = client.trusted_request(&s, "POST", "/echo", b"1").await;
     assert_eq!(got.unwrap(), b"1");
@@ -420,32 +421,51 @@ mod ws_client {
     pub fn frame(s: &AttestSession, request: u64, n: u64, text: &str) -> Message {
         let (key, nonce) = key(s, request, "client", n);
         let aad = openhttpa_headers::record::request_aad(&s.id().to_string());
-        let mut data = [b"\0", text.as_bytes()].concat();
+        let mut messages = Vec::new();
+        openhttpa_headers::record::push_message(&mut messages, 0, text.as_bytes()).unwrap();
+        let mut data = openhttpa_headers::record::pad(&messages);
         key.seal_in_place(&AeadNonce(nonce), &aad, &mut data)
             .unwrap();
         Message::Binary([&nonce[..], &data].concat().into())
     }
 
-    /// Send `m` and return the server's `n`th message, if it answers.
+    /// Send `m` and return the server's next message, if it answers.
     pub async fn exchange(
         socket: &mut Socket,
         m: Message,
         s: &AttestSession,
         request: u64,
-        n: u64,
     ) -> Option<String> {
         socket.send(m).await.ok()?;
-        let Some(Ok(Message::Binary(raw))) = socket.next().await else {
-            return None;
-        };
-        let (key, nonce) = key(s, request, "server", n);
-        assert_eq!(&raw[..12], nonce);
+        loop {
+            let frame = next_frame(socket).await?;
+            if let Some(text) = open(&frame, s, request).pop() {
+                return Some(text);
+            }
+        }
+    }
+
+    pub async fn next_frame(socket: &mut Socket) -> Option<Vec<u8>> {
+        match socket.next().await {
+            Some(Ok(Message::Binary(raw))) => Some(raw.to_vec()),
+            _ => None,
+        }
+    }
+
+    /// The messages in a frame from the server.
+    pub fn open(raw: &[u8], s: &AttestSession, request: u64) -> Vec<String> {
+        let (key, _) = key(s, request, "server", 0);
         let aad = openhttpa_headers::record::request_aad(&s.id().to_string());
         let mut data = raw[12..].to_vec();
         let plain = key
-            .open_in_place(&AeadNonce(nonce), &aad, &mut data)
+            .open_in_place(&AeadNonce(raw[..12].try_into().unwrap()), &aad, &mut data)
             .unwrap();
-        Some(String::from_utf8(plain[1..].to_vec()).unwrap())
+        let plain = openhttpa_headers::record::unpad(plain.to_vec()).unwrap();
+        openhttpa_headers::record::messages(&plain)
+            .unwrap()
+            .into_iter()
+            .map(|(_, text)| String::from_utf8(text.to_vec()).unwrap())
+            .collect()
     }
 }
 
@@ -464,7 +484,7 @@ async fn a_websocket_opens_only_with_its_own_unused_ticket() {
     assert!(ws_client::connect(addr, "/ws?x=1", &headers).await.is_err());
     let (mut a, _) = ws_client::connect(addr, "/ws", &headers).await.unwrap();
     let hello = ws_client::frame(&s, request, 1, "hello");
-    let answer = ws_client::exchange(&mut a, hello.clone(), &s, request, 1).await;
+    let answer = ws_client::exchange(&mut a, hello.clone(), &s, request).await;
     assert_eq!(answer.as_deref(), Some("hello"));
 
     // Replaying the upgrade would replay `hello` and reuse the keys.
@@ -476,7 +496,7 @@ async fn a_websocket_opens_only_with_its_own_unused_ticket() {
     let (mut b, _) = ws_client::connect(addr, "/ws", &headers).await.unwrap();
     assert_ne!(ws_client::frame(&s, request2, 1, "hello"), hello);
     assert!(
-        ws_client::exchange(&mut b, hello, &s, request2, 1)
+        ws_client::exchange(&mut b, hello, &s, request2)
             .await
             .is_none()
     );
@@ -490,7 +510,7 @@ async fn a_dropped_websocket_frame_ends_the_connection() {
     let (mut ws, _) = ws_client::connect(addr, "/ws", &headers).await.unwrap();
     let second = ws_client::frame(&s, request, 2, "after a gap");
     assert!(
-        ws_client::exchange(&mut ws, second, &s, request, 1)
+        ws_client::exchange(&mut ws, second, &s, request)
             .await
             .is_none()
     );
@@ -510,7 +530,7 @@ async fn browsers_send_the_ticket_as_a_subprotocol() {
     let (mut ws, resp) = ws_client::connect(addr, "/ws", &headers).await.unwrap();
     assert_eq!(resp.headers()["sec-websocket-protocol"], "openhttpa");
     let hi = ws_client::frame(&s, request, 1, "hi");
-    let answer = ws_client::exchange(&mut ws, hi, &s, request, 1).await;
+    let answer = ws_client::exchange(&mut ws, hi, &s, request).await;
     assert_eq!(answer.as_deref(), Some("hi"));
 }
 
@@ -519,4 +539,38 @@ async fn an_absurd_session_lifetime_is_an_error_not_a_panic() {
     let (client, wire, _) = setup().await;
     *wire.attack.lock().unwrap() = Attack::Expires("18446744073709551615");
     assert!(client.attest_handshake().await.is_err());
+}
+
+/// What the network sees of a WebSocket must not depend on how many messages the
+/// server sends or when they are ready.
+#[tokio::test]
+async fn websocket_frames_do_not_show_the_messages() {
+    let (client, _, addr) = setup().await;
+    let s = client.attest_handshake().await.unwrap();
+    let mut seen = Vec::new();
+    for burst in [1, 7] {
+        let (request, headers) = ws_client::ticket(&s, addr);
+        let (mut ws, _) = ws_client::connect(addr, "/ws", &headers).await.unwrap();
+        for n in 1..=burst {
+            use futures::SinkExt as _;
+            let word = ws_client::frame(&s, request, n, "word");
+            ws.send(word).await.unwrap();
+        }
+        let (mut lengths, mut messages) = (Vec::new(), 0);
+        while let Ok(frame) =
+            tokio::time::timeout(Duration::from_millis(400), ws_client::next_frame(&mut ws)).await
+        {
+            let frame = frame.expect("the connection stays open");
+            messages += ws_client::open(&frame, &s, request).len();
+            lengths.push(frame.len());
+        }
+        assert_eq!(messages as u64, burst);
+        seen.push(lengths);
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(
+        seen[0].len(),
+        40,
+        "until a full second passed without messages"
+    );
 }

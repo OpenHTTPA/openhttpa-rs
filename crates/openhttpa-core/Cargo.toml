@@ -45,5 +45,5 @@ hmac            = { workspace = true }
 
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 proptest = { workspace = true }

@@ -102,6 +102,10 @@ impl openhttpa_transport::connection::AttestTransport for SwarmTransport {
                         &openhttpa_core::handshake::AtHsRequest {
                             client_suites: &client_hdrs.cipher_suites,
                             client_versions: &client_hdrs.versions,
+                            client_offer: &openhttpa_headers::transcript::offer_hash(
+                                &client_hdrs.cipher_suites,
+                                &client_hdrs.versions,
+                            ),
                             client_random: &client_random,
                             client_challenge: &challenge,
                             client_share: &client_share,

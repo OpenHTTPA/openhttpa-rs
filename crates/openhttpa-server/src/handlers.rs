@@ -251,6 +251,13 @@ pub async fn aths_handler(
         }
     };
 
+    let client_offer = match openhttpa_headers::transcript::offer_hash_of_request(req.headers()) {
+        Ok(h) => h,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("bad AtHS headers: {e}")).into_response();
+        }
+    };
+
     // 3. Validate client random and challenge length.
     let client_random: [u8; 32] = match req_headers.random.as_slice().try_into() {
         Ok(r) => r,
@@ -287,6 +294,7 @@ pub async fn aths_handler(
             &openhttpa_core::handshake::AtHsRequest {
                 client_suites: &req_headers.cipher_suites,
                 client_versions: &req_headers.versions,
+                client_offer: &client_offer,
                 client_random: &client_random,
                 client_challenge: &client_challenge,
                 client_share: &client_share,

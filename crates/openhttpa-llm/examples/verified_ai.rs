@@ -29,26 +29,16 @@ async fn main() {
             let content = "The common side effects of Aspirin include gastrointestinal irritation, increased bleeding risk, and in rare cases, allergic reactions like hives or asthma.";
 
             // 2. Compute hashes for Provenance Proving
-            use sha2::{Digest, Sha256};
-            let mut model_hasher = Sha256::new();
-            model_hasher.update("llama3-70b-confidential".as_bytes());
-            let model_id: [u8; 32] = model_hasher.finalize().into();
-
-            // Match client-side message canonicalization
-            let mut input_hasher = Sha256::new();
-            if let Some(messages) = req["messages"].as_array() {
-                for m in messages {
-                    input_hasher.update(m["role"].as_str().unwrap().as_bytes());
-                    input_hasher.update(m["content"].as_str().unwrap().as_bytes());
-                }
-            }
-            let input_hash: [u8; 32] = input_hasher.finalize().into();
-
-            let mut output_hasher = Sha256::new();
-            output_hasher.update(content.as_bytes());
-            let output_hash: [u8; 32] = output_hasher.finalize().into();
+            let messages: Vec<ChatMessage> =
+                serde_json::from_value(req["messages"].clone()).unwrap();
+            let (model_id, input_hash, output_hash) = ConfidentialLlmClient::compute_vai_hashes(
+                "llama3-70b-confidential",
+                &messages,
+                content,
+            );
 
             // Generate TEE Quote (Mocked)
+            use sha2::Digest as _;
             // The report_data must cryptographically bind the output to the query.
             let mut vai_hasher = sha2::Sha512::new();
             vai_hasher.update(b"openhttpa vai v1");

@@ -11,6 +11,45 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+- **⚠️ BREAKING: the handshake covers what the client offered (AUD-18, ADR-009).** Someone on the network
+  path could remove the hybrid post-quantum suite from an offer, and both ends agreed on a classical one.
+  The client in this repository offers a single suite and was not affected. Upgrade clients and servers
+  together. `AtHsRequest` has a new field, `client_offer`.
+- **⚠️ BREAKING: streams and WebSockets no longer show the length, number or timing of tokens (AUD-19, AUD-29,
+  ADR-009).** Frames are padded to 2 KiB and leave every 50 ms, with filler when there is no data.
+  - A stream now carries bytes. Frames don't match what the application wrote. `seal_stream` writes one JSON
+    value per line.
+  - A WebSocket frame holds a list of messages, so `openhttpa_unseal_ws` returns an array.
+  - `AttestWsSession::send_*` queue a message. Success no longer means that it was sent.
+  - The unused `PaddingConfig` is gone.
+- **Evidence can name the model (AUD-27, ADR-010).** `openhttpa_tee::tdx::measure_model` measures the weights
+  into a TDX register, and `TdxPolicy::with_model` makes a client refuse any other model. Tested on TDX with an
+  NVIDIA H100.
+- **⚠️ BREAKING: the agent server returns the quotes of its hardware (AUD-28).** `getAgentAttestation` always
+  returned a simulated quote labelled `tdx`. It now returns a list of `quotes`, and `simulated`. Simulated quotes
+  need a debug build and `OPENHTTPA_ALLOW_MOCK_HARDWARE=1`.
+- **V-AI proofs are bound to one conversation (AUD-20).** Messages were hashed without separators, so a
+  proof for one conversation also matched others. Servers must now hash with
+  `ConfidentialLlmClient::compute_vai_hashes`. `require_provenance` was documented but did not exist; now
+  it does, and refuses replies without a proof.
+- **`chat_stream` no longer hides errors (AUD-21).** It skipped events it could not read, lost events that
+  were split over two chunks, and ended normally when the server reported an error.
+- **The MCP client checks that a response answers its request (AUD-22)**, and no longer reads an empty
+  response as an empty tool list.
+- **The oracle connects only to addresses it has checked (AUD-23).** It resolved a name twice, so DNS
+  rebinding could reach internal services. Azure's platform endpoint, multicast and NAT64 forms of private
+  addresses are refused too.
+- **Demo: script injection, logged secrets and made-up evidence (AUD-24).** Chat messages from other visitors were
+  inserted as HTML, which allowed script injection. The server logged submitted values and messages, and
+  returned a constant as evidence for the sum. The page called simulated evidence "Verified". The content
+  security policy no longer allows inline scripts.
+- **`openhttpa_llm::enclave_inference` is removed (AUD-25).** It had no model and answered with fixed text.
+- **Corrected claims (AUD-26).** The README and reports said that Tamarin proved the protocol, when it had
+  no result. The LLM documentation said that a quote always covers the model weights.
+- **Corrected FIPS claims (CRYPTO-C03).** The FIPS report claimed Level 3, self-tests and an integrity check that
+  do not exist. It now lists what runs in a validated module and what doesn't.
+- **Tamarin proves the handshake.** ML-KEM was modelled as a Diffie-Hellman exchange, and no lemma ever
+  finished. It is now modelled as a KEM, and all six lemmas are verified.
 - **⚠️ BREAKING: responses, streams and WebSockets are bound to their request (AUD-01, ADR-008).**
   Upgrade clients and servers together. The handshake is unchanged. Someone on the network path could:
   - hold back a response and deliver it as the answer to a later request;
@@ -336,6 +375,8 @@ is still allowed (for unauthenticated modes).
 
 ### Changed
 
+- The server picks the protocol version in its own order of preference, as it does the cipher suite.
+- New demo site.
 - Implemented A2A handshake logic and migrated trait definitions to use native async functions.
 - Replaced `innerHTML` with DOM API elements in session list rendering to improve security and performance.
 - Improved security for PSK storage and added comprehensive unit tests across transportation, attestation, and middleware modules.
@@ -356,6 +397,9 @@ is still allowed (for unauthenticated modes).
 
 ### Fixed
 
+- **The Java and .NET bindings build and have working tests (AUD-30).** Their tests, examples and README used a
+  constructor argument that neither class has, and the .NET project could not be compiled.
+- MCP `tools/list` returns `inputSchema`, as MCP specifies, instead of `input_schema`.
 - ML-DSA-65 evidence tokens name the right COSE algorithm (-49). They said -46, which is HSS/LMS.
 - `make example-*` works again for the LLM, federation, GPU, orchestration and oblivious examples, and
   mock SEV-SNP quotes verify.

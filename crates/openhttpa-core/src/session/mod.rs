@@ -640,6 +640,18 @@ mod tests {
         .unwrap()
     }
 
+    pub(super) fn attested_session() -> AttestSession {
+        AttestSession::new(
+            AtbId::new(),
+            CipherSuite::X25519MlKem768Aes256GcmSha384,
+            ProtocolVersion::V2,
+            dummy_keys(),
+            Instant::now() + std::time::Duration::from_secs(3600),
+            ReplayStrategy::default(),
+            None,
+        )
+    }
+
     #[test]
     fn new_session_is_alive() {
         let sess = AttestSession::new(

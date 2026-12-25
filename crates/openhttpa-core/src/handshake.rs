@@ -21,6 +21,7 @@
 
 use openhttpa_attestation::{PolicyEngine, QuoteVerifier, RevocationProvider};
 pub use openhttpa_crypto::{hkdf::SessionKeys, key_exchange::HybridKemPair};
+use openhttpa_headers::transcript::Transcript;
 use openhttpa_proto::{
     AtbId, AttestQuote, CipherSuite, OpenHttpaError, ProtocolVersion, ProvenanceChain,
 };
@@ -264,6 +265,12 @@ pub struct ServerKeyShare {
 pub struct AtHsRequest<'a> {
     pub client_suites: &'a [CipherSuite],
     pub client_versions: &'a [ProtocolVersion],
+    /// What the client offered, as it sent it:
+    /// [`openhttpa_headers::transcript::offer_hash_of_request`], or
+    /// [`openhttpa_headers::transcript::offer_hash`] over other transports.
+    /// Hash the received tokens, not `client_suites` and `client_versions`,
+    /// which leave out what this server does not know.
+    pub client_offer: &'a [u8; 48],
     pub client_random: &'a [u8; 32],
     pub client_challenge: &'a [u8; 48], // Hardened: full 48-byte challenge
     pub client_share: &'a ClientKeyShare,
@@ -510,11 +517,11 @@ impl AtHsExecutor {
             );
         }
 
-        // Negotiate version.
-        let version = req
-            .client_versions
+        // Negotiate version, in the server's order of preference like the suite.
+        let version = self
+            .supported_versions
             .iter()
-            .find(|v| self.supported_versions.contains(v))
+            .find(|v| req.client_versions.contains(v))
             .copied()
             .ok_or(HandshakeError::NoVersionOverlap)?;
 
@@ -686,7 +693,6 @@ impl AtHsExecutor {
         Ok((suite, version, server_share, result))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn compute_transcript_hash(
         req: &AtHsRequest<'_>,
         suite: CipherSuite,
@@ -695,31 +701,20 @@ impl AtHsExecutor {
         server_pub_share: &openhttpa_crypto::key_exchange::KeyShare,
         ct_bytes: &[u8],
     ) -> [u8; 48] {
-        let mut hasher = Sha384::new();
-        hasher.update((req.client_random.len() as u64).to_be_bytes());
-        hasher.update(req.client_random);
-        hasher.update((req.client_challenge.len() as u64).to_be_bytes());
-        hasher.update(req.client_challenge);
-        hasher.update((req.client_share.ecdhe_public.len() as u64).to_be_bytes());
-        hasher.update(&req.client_share.ecdhe_public);
-        hasher.update((req.client_share.mlkem_public.len() as u64).to_be_bytes());
-        hasher.update(&req.client_share.mlkem_public);
-        hasher.update((server_random.len() as u64).to_be_bytes());
-        hasher.update(server_random);
-        hasher.update((server_pub_share.ecdhe_public.len() as u64).to_be_bytes());
-        hasher.update(&server_pub_share.ecdhe_public);
-        hasher.update((ct_bytes.len() as u64).to_be_bytes());
-        hasher.update(ct_bytes);
-        hasher.update((server_pub_share.mlkem_public.len() as u64).to_be_bytes());
-        hasher.update(&server_pub_share.mlkem_public);
-        hasher.update(suite.numeric_id().to_be_bytes());
-        hasher.update([version.numeric_id()]);
-
-        let transcript_hash = hasher.finalize();
-        transcript_hash
-            .as_slice()
-            .try_into()
-            .expect("SHA-384 is 48 bytes")
+        Transcript {
+            client_random: req.client_random,
+            challenge: req.client_challenge,
+            client_ecdhe: &req.client_share.ecdhe_public,
+            client_mlkem: &req.client_share.mlkem_public,
+            server_random: &server_random,
+            server_ecdhe: &server_pub_share.ecdhe_public,
+            mlkem_ciphertext: ct_bytes,
+            server_mlkem: &server_pub_share.mlkem_public,
+            suite,
+            version,
+            offer: req.client_offer,
+        }
+        .hash()
     }
 
     async fn verify_client_quotes(
@@ -847,6 +842,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -878,6 +874,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -935,6 +932,7 @@ mod tests {
                         &AtHsRequest {
                             client_suites: &[suite],
                             client_versions: &[ProtocolVersion::V2],
+                            client_offer: &[0; 48],
                             client_random: &client_random,
                             client_challenge: &client_challenge,
                             client_share: &client_share,
@@ -965,6 +963,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -981,6 +980,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_server_chooses_the_version() {
+        let executor = AtHsExecutor::new(vec![], vec![ProtocolVersion::V2, ProtocolVersion::V1]);
+        let (client_share, client_random, client_challenge) = setup_client();
+        let result = executor
+            .execute_server(
+                &AtHsRequest {
+                    client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
+                    client_versions: &[ProtocolVersion::V1, ProtocolVersion::V2],
+                    client_offer: &[0; 48],
+                    client_random: &client_random,
+                    client_challenge: &client_challenge,
+                    client_share: &client_share,
+                    client_quotes: &[],
+                    atb_ttl_secs: 3600,
+                    provenance: None,
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.1, ProtocolVersion::V2);
+    }
+
+    #[tokio::test]
     async fn no_version_overlap_errors() {
         let executor = AtHsExecutor::new(vec![], vec![ProtocolVersion::V2]);
         let (client_share, client_random, client_challenge) = setup_client();
@@ -989,6 +1014,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V1],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1013,6 +1039,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1040,6 +1067,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1095,6 +1123,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1162,6 +1191,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1220,6 +1250,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1277,6 +1308,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1318,6 +1350,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,
@@ -1408,6 +1441,7 @@ mod tests {
                 &AtHsRequest {
                     client_suites: &[CipherSuite::X25519MlKem768Aes256GcmSha384],
                     client_versions: &[ProtocolVersion::V2],
+                    client_offer: &[0; 48],
                     client_random: &client_random,
                     client_challenge: &client_challenge,
                     client_share: &client_share,

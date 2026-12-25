@@ -86,7 +86,9 @@ impl OpenHttpaSession {
         Ok(res)
     }
 
-    /// Seal a stream of serialisable values into an encrypted response stream.
+    /// Seal a stream of serialisable values into an encrypted response stream,
+    /// one JSON value per line. Frames don't show where one value ends, or when
+    /// it was ready, see [`StreamSealer::seal_all`].
     #[allow(clippy::missing_panics_doc)]
     pub fn seal_stream<St, T>(self, stream: St) -> Response
     where
@@ -95,8 +97,9 @@ impl OpenHttpaSession {
     {
         use futures::StreamExt;
         let chunks = stream.map(|item| {
-            let plaintext =
+            let mut plaintext =
                 serde_json::to_vec(&item?).map_err(|e| LlmError::Transport(e.to_string()))?;
+            plaintext.push(b'\n');
             Ok::<_, LlmError>(bytes::Bytes::from(plaintext))
         });
         let sealed = StreamSealer::new(self.session, Side::Server, self.request).seal_all(chunks);

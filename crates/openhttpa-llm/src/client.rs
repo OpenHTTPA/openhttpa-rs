@@ -28,6 +28,8 @@ pub enum LlmError {
     InvalidResponse(String),
     #[error("LLM inference error: {0}")]
     Inference(String),
+    #[error("the reply carries no provenance proof")]
+    MissingProvenance,
 }
 
 /// A confidential LLM client backed by an `OpenHTTPA` session.
@@ -40,6 +42,7 @@ pub struct ConfidentialLlmClient {
     session: Arc<tokio::sync::RwLock<Option<AttestSession>>>,
     model: String,
     inference_path: String,
+    require_provenance: bool,
 }
 
 impl ConfidentialLlmClient {
@@ -63,6 +66,7 @@ impl ConfidentialLlmClient {
             session: Arc::new(tokio::sync::RwLock::new(Some(session))),
             model: model.to_string(),
             inference_path: inference_path.to_string(),
+            require_provenance: false,
         })
     }
 
@@ -149,33 +153,37 @@ impl ConfidentialLlmClient {
                 }
                 Err(e) => return Err(LlmError::Inference(format!("ZK verification failed: {e}"))),
             }
+        } else if self.require_provenance {
+            return Err(LlmError::MissingProvenance);
         }
 
         Ok(content)
     }
 
-    fn compute_vai_hashes(
+    /// What a V-AI proof commits to: hashes of the model name, the messages
+    /// and the reply. Servers must use this function too.
+    ///
+    /// Every role and message is length-prefixed, so two different
+    /// conversations never have the same input hash.
+    #[must_use]
+    pub fn compute_vai_hashes(
         model: &str,
         messages: &[ChatMessage],
         content: &str,
     ) -> ([u8; 32], [u8; 32], [u8; 32]) {
         use sha2::{Digest, Sha256};
-        let mut model_hasher = Sha256::new();
-        model_hasher.update(model.as_bytes());
-        let model_id: [u8; 32] = model_hasher.finalize().into();
-
-        let mut input_hasher = Sha256::new();
+        let mut input = Sha256::new();
         for m in messages {
-            input_hasher.update(m.role.to_string().as_bytes());
-            input_hasher.update(m.content.as_bytes());
+            for field in [m.role.to_string().as_str(), &m.content] {
+                input.update((field.len() as u64).to_be_bytes());
+                input.update(field);
+            }
         }
-        let input_hash: [u8; 32] = input_hasher.finalize().into();
-
-        let mut output_hasher = Sha256::new();
-        output_hasher.update(content.as_bytes());
-        let output_hash: [u8; 32] = output_hasher.finalize().into();
-
-        (model_id, input_hash, output_hash)
+        (
+            Sha256::digest(model).into(),
+            input.finalize().into(),
+            Sha256::digest(content).into(),
+        )
     }
 
     /// Send a chat completion request and return a stream of tokens.
@@ -187,6 +195,9 @@ impl ConfidentialLlmClient {
         &self,
         messages: &[ChatMessage],
     ) -> Result<impl futures::Stream<Item = Result<String, LlmError>>, LlmError> {
+        if self.require_provenance {
+            return Err(LlmError::MissingProvenance);
+        }
         let session = self.ensure_session().await?;
         let mut req_body = ChatRequest::new(&self.model, messages.to_vec());
         req_body.stream = true;
@@ -206,27 +217,14 @@ impl ConfidentialLlmClient {
 
         use futures::StreamExt;
         use http_body_util::BodyExt;
+        let mut events = StreamEvents::default();
         Ok(stream
             .into_data_stream()
-            .map(|chunk_res| {
-                let chunk = chunk_res.map_err(|e| LlmError::Transport(e.to_string()))?;
-                let text = String::from_utf8(chunk.to_vec())
-                    .map_err(|e| LlmError::InvalidResponse(e.to_string()))?;
-
-                // OpenAI stream format is 'data: {...}'
-                // For simplicity, we just look for the content field if it's there.
-                if let Some(rest) = text.strip_prefix("data: ") {
-                    let json_part = rest.trim();
-                    if json_part == "[DONE]" {
-                        return Ok(String::new());
-                    }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_part)
-                        && let Some(content) = val["choices"][0]["delta"]["content"].as_str()
-                    {
-                        return Ok(content.to_owned());
-                    }
-                }
-                Ok(String::new())
+            .map(Some)
+            .chain(futures::stream::iter([None]))
+            .map(move |chunk| match chunk {
+                Some(chunk) => events.push(&chunk.map_err(|e| LlmError::Transport(e.to_string()))?),
+                None => events.finish(),
             })
             .filter(|res| futures::future::ready(res.as_ref().map_or(true, |s| !s.is_empty()))))
     }
@@ -253,6 +251,50 @@ impl ConfidentialLlmClient {
     }
 }
 
+/// Reads the text out of a streamed reply: server-sent events
+/// (`data: {...}`), or one JSON object per line. Chunks may cut them anywhere.
+#[derive(Default)]
+struct StreamEvents(Vec<u8>);
+
+impl StreamEvents {
+    fn push(&mut self, chunk: &[u8]) -> Result<String, LlmError> {
+        self.0.extend_from_slice(chunk);
+        let mut out = String::new();
+        while let Some(end) = self.0.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.0.drain(..=end).collect();
+            out += &Self::line(&line)?;
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Result<String, LlmError> {
+        Self::line(&std::mem::take(&mut self.0))
+    }
+
+    /// Other fields and comments are allowed by the event stream format.
+    fn line(line: &[u8]) -> Result<String, LlmError> {
+        let line = line.trim_ascii();
+        match line.strip_prefix(b"data:") {
+            None if line.starts_with(b"{") => Self::text(line),
+            None => Ok(String::new()),
+            Some(data) if data.trim_ascii() == b"[DONE]" => Ok(String::new()),
+            Some(data) => Self::text(data),
+        }
+    }
+
+    /// An unreadable event or an error report must not pass for the end of a
+    /// complete answer.
+    fn text(json: &[u8]) -> Result<String, LlmError> {
+        let event: serde_json::Value =
+            serde_json::from_slice(json).map_err(|e| LlmError::InvalidResponse(e.to_string()))?;
+        if let Some(error) = event.get("error") {
+            return Err(LlmError::Inference(error.to_string()));
+        }
+        let text = event["choices"][0]["delta"]["content"].as_str();
+        Ok(text.unwrap_or_default().to_owned())
+    }
+}
+
 /// Builder for [`ConfidentialLlmClient`].
 #[derive(Default)]
 pub struct ConfidentialLlmClientBuilder {
@@ -261,6 +303,7 @@ pub struct ConfidentialLlmClientBuilder {
     inference_path: Option<String>,
     tee_providers: Vec<Arc<dyn openhttpa_tee::provider::TeeProvider>>,
     verifier: Option<Arc<dyn openhttpa_attestation::QuoteVerifier>>,
+    require_provenance: bool,
 }
 
 impl ConfidentialLlmClientBuilder {
@@ -275,6 +318,14 @@ impl ConfidentialLlmClientBuilder {
     #[must_use]
     pub fn verifier(mut self, verifier: Arc<dyn openhttpa_attestation::QuoteVerifier>) -> Self {
         self.verifier = Some(verifier);
+        self
+    }
+
+    /// Refuse replies without a valid V-AI proof. Streamed replies carry none,
+    /// so [`ConfidentialLlmClient::chat_stream`] then always fails.
+    #[must_use]
+    pub const fn require_provenance(mut self, required: bool) -> Self {
+        self.require_provenance = required;
         self
     }
 
@@ -350,6 +401,7 @@ impl ConfidentialLlmClientBuilder {
             session: Arc::new(tokio::sync::RwLock::new(Some(session))),
             model,
             inference_path,
+            require_provenance: self.require_provenance,
         })
     }
 }
@@ -358,7 +410,6 @@ impl ConfidentialLlmClientBuilder {
 mod tests {
     use super::*;
     use crate::types::Role;
-    use sha2::Digest;
 
     struct DummyTransport {
         sessions: Arc<dashmap::DashMap<String, openhttpa_core::session::AttestSession>>,
@@ -405,14 +456,21 @@ mod tests {
                         challenge_fixed[..len].copy_from_slice(&c[..len]);
                     }
 
-                    let transcript_hash = Self::compute_transcript(
-                        client_random,
-                        &challenge_fixed,
-                        &client_ks,
-                        server_random,
-                        &server_pub,
-                        &ct,
-                    );
+                    let transcript_hash = openhttpa_headers::transcript::Transcript {
+                        client_random: &client_random,
+                        challenge: &challenge_fixed,
+                        client_ecdhe: &client_ks.ecdhe_public,
+                        client_mlkem: &client_ks.mlkem_public,
+                        server_random: &server_random,
+                        server_ecdhe: &server_pub.ecdhe_public,
+                        mlkem_ciphertext: &ct,
+                        server_mlkem: &server_pub.mlkem_public,
+                        suite: openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384,
+                        version: openhttpa_proto::ProtocolVersion::V2,
+                        offer: &openhttpa_headers::transcript::offer_hash_of_request(&req.headers)
+                            .unwrap(),
+                    }
+                    .hash();
 
                     let base_id = openhttpa_proto::AtbId::new();
                     let keys = openhttpa_crypto::hkdf::SessionKeys::derive(
@@ -501,45 +559,6 @@ mod tests {
                     trailers: None,
                 })
             })
-        }
-    }
-
-    impl DummyTransport {
-        fn compute_transcript(
-            client_random: [u8; 32],
-            challenge_bytes: &[u8],
-            client_ks: &openhttpa_crypto::key_exchange::KeyShare,
-            server_random: [u8; 32],
-            server_pub: &openhttpa_crypto::key_exchange::KeyShare,
-            ct: &[u8],
-        ) -> sha2::digest::Output<sha2::Sha384> {
-            let mut hasher = sha2::Sha384::new();
-            hasher.update((client_random.len() as u64).to_be_bytes());
-            hasher.update(client_random);
-            let mut challenge_fixed = [0u8; 48];
-            let len = challenge_bytes.len().min(48);
-            challenge_fixed[..len].copy_from_slice(&challenge_bytes[..len]);
-            hasher.update((challenge_fixed.len() as u64).to_be_bytes());
-            hasher.update(challenge_fixed);
-            hasher.update((client_ks.ecdhe_public.len() as u64).to_be_bytes());
-            hasher.update(&client_ks.ecdhe_public);
-            hasher.update((client_ks.mlkem_public.len() as u64).to_be_bytes());
-            hasher.update(&client_ks.mlkem_public);
-            hasher.update((server_random.len() as u64).to_be_bytes());
-            hasher.update(server_random);
-            hasher.update((server_pub.ecdhe_public.len() as u64).to_be_bytes());
-            hasher.update(&server_pub.ecdhe_public);
-            hasher.update((ct.len() as u64).to_be_bytes());
-            hasher.update(ct);
-            hasher.update((server_pub.mlkem_public.len() as u64).to_be_bytes());
-            hasher.update(&server_pub.mlkem_public);
-            hasher.update(
-                openhttpa_proto::CipherSuite::X25519MlKem768Aes256GcmSha384
-                    .numeric_id()
-                    .to_be_bytes(),
-            );
-            hasher.update([openhttpa_proto::ProtocolVersion::V2.numeric_id()]);
-            hasher.finalize()
         }
     }
 
@@ -648,5 +667,55 @@ mod tests {
         let (_, _, h1) = ConfidentialLlmClient::compute_vai_hashes("model", &msgs, "response A");
         let (_, _, h2) = ConfidentialLlmClient::compute_vai_hashes("model", &msgs, "response B");
         assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn different_conversations_never_share_an_input_hash() {
+        let hash = |messages: &[(Role, &str)]| {
+            let messages: Vec<_> = messages
+                .iter()
+                .map(|(role, content)| ChatMessage {
+                    role: role.clone(),
+                    content: (*content).to_owned(),
+                })
+                .collect();
+            ConfidentialLlmClient::compute_vai_hashes("m", &messages, "").1
+        };
+        // Both are "userapproveassistantdone" without the length prefixes.
+        assert_ne!(
+            hash(&[(Role::User, "approve"), (Role::Assistant, "done")]),
+            hash(&[(Role::User, "approveassistantdone")]),
+        );
+    }
+
+    /// Feed `chunks` to the parser and return the whole text.
+    fn read_events(chunks: &[&[u8]]) -> Result<String, LlmError> {
+        let mut events = StreamEvents::default();
+        let mut text = String::new();
+        for chunk in chunks {
+            text += &events.push(chunk)?;
+        }
+        Ok(text + &events.finish()?)
+    }
+
+    #[test]
+    fn stream_events_survive_any_chunking() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Grü\"}}]}\n\n: ping\n\n\
+                   data: {\"choices\":[{\"delta\":{\"content\":\"ße\"}}]}\n\ndata: [DONE]\n\n";
+        assert_eq!(read_events(&[sse.as_bytes()]).unwrap(), "Grüße");
+        let bytes: Vec<&[u8]> = sse.as_bytes().chunks(1).collect();
+        assert_eq!(read_events(&bytes).unwrap(), "Grüße");
+        // One object per line, as `OpenHttpaSession::seal_stream` sends.
+        let lines = b"{\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n".repeat(2);
+        assert_eq!(read_events(&[&lines]).unwrap(), "aa");
+        assert_eq!(read_events(&[&lines[..50], &lines[50..]]).unwrap(), "aa");
+    }
+
+    #[test]
+    fn stream_errors_are_not_swallowed() {
+        let failed = read_events(&[b"data: {\"error\":{\"message\":\"overloaded\"}}\n\n"]);
+        assert!(matches!(failed, Err(LlmError::Inference(_))));
+        let garbled = read_events(&[b"data: {\"choices\":\n\n"]);
+        assert!(matches!(garbled, Err(LlmError::InvalidResponse(_))));
     }
 }

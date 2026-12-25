@@ -51,6 +51,7 @@ pub mod attest_headers;
 pub mod method;
 pub mod record;
 pub mod trailers;
+pub mod transcript;
 
 pub use attest_headers::*;
 pub use method::attest_method;

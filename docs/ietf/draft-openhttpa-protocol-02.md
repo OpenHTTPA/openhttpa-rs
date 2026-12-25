@@ -269,8 +269,13 @@ T = SHA-384( lp(client_random)            ; Attest-Random of the request, 32 oct
           || lp(mlkem_ciphertext)         ; 1088 octets
           || lp(server_mlkem_public)      ; 1184 octets
           || u16(cipher_suite_id)
-          || u8(version_id) )
+          || u8(version_id)
+          || SHA-384( lp(offered_suites) || lp(offered_versions) ) )
 ```
+
+`offered_suites` and `offered_versions` are the tokens of `Attest-Cipher-Suites` and `Attest-Versions`
+in the order the client sent them, joined with `,`. The server MUST include tokens it does not know.
+This way both ends notice if someone on the path removes a suite to force a weaker one.
 
 | Cipher suite                         | `cipher_suite_id` |
 | ------------------------------------ | ----------------- |
@@ -777,6 +782,17 @@ Message bodies are sealed with the AEAD of the negotiated suite, under the write
 A request body is `{"ciphertext": hex}` and a response body is
 `{"nonce": server counter, "ciphertext": hex}`.
 
+The plaintext of a stream or WebSocket frame is padded before it is sealed: one octet `0x80`, then as
+few zero octets as bring it to a multiple of 2048. After authentication a receiver MUST remove the
+padding, and MUST refuse a frame that is not padded this way.
+
+A stream carries octets. Frames can divide them anywhere, and a frame can carry none. A sender SHOULD
+send one frame every 50 milliseconds whether or not it has data, and SHOULD end the stream after a
+whole number of seconds. It MAY send at once when 64 KiB or more are waiting. Otherwise the length,
+number and timing of frames would be those of a language model's tokens, which is enough to
+reconstruct much of a reply. The start of a stream, its duration in seconds and the volume of bulk
+data remain visible.
+
 A stream (`application/x-openhttpa-stream`) is a sequence of frames, each a 32-bit big-endian word,
 an 8-octet big-endian counter and the ciphertext. The highest bit of the word is `last`, the other
 31 bits are the length of the ciphertext. `chain` is 48 zero octets for the first frame and
@@ -787,7 +803,10 @@ stream that stops earlier, or continues after it, as an error.
 A WebSocket is opened by a trusted request. Its keys and IVs come from
 `HKDF-SHA384(salt = request, IKM = Master Secret)` with the labels `openhttpa_v2_ws_client_key`,
 `openhttpa_v2_ws_server_key`, `openhttpa_v2_ws_client_iv` and `openhttpa_v2_ws_server_iv`. Frame
-counters start at 1 and MUST be consecutive in each direction.
+counters start at 1 and MUST be consecutive in each direction. The plaintext of a frame is a list of
+zero or more messages, each one octet for the kind (0 for text, 1 for binary), a 32-bit big-endian
+length and the payload. After a message, a server SHOULD send a frame every 50 milliseconds until a
+second has passed without messages.
 
 # Protocol State Machine
 
@@ -1136,7 +1155,7 @@ This section records the implementation status as of November 2026.
   and refuses them by name.
 - **Formal models**: ProVerif and Tamarin models of the handshake are maintained with the
   reference implementation. The Tamarin model tags each role's signature as in
-  {{identity-signatures}}; it was not re-run for this revision.
+  {{identity-signatures}}. All six of its lemmas are verified.
 
 # Acknowledgements
 

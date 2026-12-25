@@ -58,6 +58,27 @@ enough, because anyone can rent such hardware.
 
 ---
 
+## Which model is loaded
+
+A quote covers the software a guest booted, not the weights it loads later. On Intel TDX with Linux 6.16 or
+later, the server can add them ([ADR-010](docs/adr/ADR-010-model-measurement.md)):
+
+```rust
+// Server, as root, before loading the model. Load exactly these files.
+openhttpa_tee::tdx::measure_model(Path::new("/run/model"))?;
+
+// Client. The digest comes from `openhttpa_tee::model::model_digest` on your own copy.
+let policy = TdxPolicy::cloud_host(vec![mrtd]).with_model(rtmr1, rtmr2, &model_digest);
+```
+
+- Copy the weights into memory (tmpfs) or onto storage with integrity protection first. The host can change
+  an ordinary disk after the measurement.
+- Protect the root file system with dm-verity or a unified kernel image. On stock cloud images no register
+  covers it, so the host could replace your server.
+- A guest serves one model until it restarts.
+
+---
+
 ## NVIDIA H100 / Hopper GPU Setup
 
 A GPU quote proves that a genuine NVIDIA GPU, with approved firmware and driver, signed the session. It says nothing about the software on the host, so OpenHTTPA only accepts it next to a CPU TEE quote.

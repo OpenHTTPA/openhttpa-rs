@@ -90,12 +90,12 @@ impl OpenHttpaMcpClient {
             .await
             .map_err(|e| McpClientError::OpenHttpa(e.to_string()))?;
 
-        // Handle stub response in tests
-        if response_bytes.is_empty() {
-            return Ok(json!({ "tools": [] }));
-        }
-
         let response: McpResponse = serde_json::from_slice(&response_bytes)?;
+        if response.id != request_id {
+            return Err(McpClientError::Protocol(
+                "the response answers a different request".to_owned(),
+            ));
+        }
 
         if let Some(error) = response.error {
             return Err(McpClientError::Protocol(error.message));

@@ -8,7 +8,7 @@ cargo build -p openhttpa-agent-server
 
 # Start the Rust Agent Server in the background
 echo "Starting openhttpa-agent-server on port 8081..."
-cargo run -p openhttpa-agent-server > /tmp/agent.log 2>&1 &
+OPENHTTPA_ALLOW_MOCK_HARDWARE=1 cargo run -p openhttpa-agent-server > /tmp/agent.log 2>&1 &
 SERVER_PID=$!
 
 # Navigate back to webapp

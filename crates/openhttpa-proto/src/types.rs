@@ -622,24 +622,6 @@ pub struct TrustedCargo {
 
 // ─── Padding & Metadata Protection ───────────────────────────────────────────
 
-/// Configuration for constant-size or block-size padding of encrypted payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum PaddingConfig {
-    /// No padding applied.
-    None,
-    /// Pad to the next multiple of the given block size (e.g., 256 or 512).
-    BlockSize(usize),
-    /// Pad to a constant maximum size.
-    ConstantSize(usize),
-}
-
-impl Default for PaddingConfig {
-    fn default() -> Self {
-        Self::BlockSize(256)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OhttpRelayConfig {
     /// The relay endpoint URI.

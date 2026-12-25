@@ -29,8 +29,10 @@ export default function Home() {
 
   const handleFetchQuote = async () => {
     setLoading(true);
-    addLog(`Requesting TDX Attestation Quote from Agent Server...`);
-    const nonce = Math.random().toString(36).substring(2);
+    addLog(`Requesting attestation from the agent server...`);
+    const nonce = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
 
     try {
       const response = await fetch('/api/graphql', {
@@ -40,9 +42,12 @@ export default function Home() {
           query: `
             query GetAttestation($nonce: String!) {
               getAgentAttestation(nonce: $nonce) {
-                quoteType
-                rawBase64
-                quddBase64
+                simulated
+                quotes {
+                  quoteType
+                  rawBase64
+                  quddBase64
+                }
               }
             }
           `,
@@ -51,19 +56,21 @@ export default function Home() {
       });
 
       const result = await response.json();
-      const quote = result.data?.getAgentAttestation;
+      const attestation = result.data?.getAgentAttestation;
 
-      if (quote) {
-        setTeeQuote(quote);
-        // The agent server makes this quote with its mock provider, and this
-        // page has no verifier. Never present it as verified.
+      if (attestation) {
+        setTeeQuote(attestation);
+        // This page has no verifier. Never present a quote as verified.
         setHasTeeQuote(true);
+        const types = attestation.quotes.map((q: any) => q.quoteType.toUpperCase()).join(' + ');
         addLog(
-          `Received a simulated ${quote.quoteType.toUpperCase()} quote. It was NOT verified and proves nothing about the server.`,
+          attestation.simulated
+            ? `Received a simulated ${types} quote. It proves nothing about the server.`
+            : `Received a ${types} quote from the server's hardware. This page did NOT verify it.`,
         );
         setLoading(false);
       } else {
-        addLog(`Error: Failed to fetch attestation quote.`);
+        addLog(`Error: ${result.errors?.[0]?.message ?? 'no attestation in the response'}`);
         setLoading(false);
       }
     } catch (err: any) {
@@ -260,10 +267,12 @@ export default function Home() {
 
           <section className="space-y-4">
             <h2 className="font-outfit text-2xl font-bold flex items-center justify-between">
-              <span>Agent Server TEE Quote (Demo)</span>
+              <span>Agent Server TEE Quote</span>
               {hasTeeQuote && (
                 <span className="text-sm px-3 py-1 bg-amber-500/20 text-amber-400 rounded-full border border-amber-500/30">
-                  Simulated quote (not verified)
+                  {teeQuote?.simulated
+                    ? 'Simulated quote (not verified)'
+                    : 'Hardware quote (not verified by this page)'}
                 </span>
               )}
             </h2>
@@ -278,18 +287,26 @@ export default function Home() {
                   disabled={loading}
                   className="px-6 py-3 bg-rose-600 hover:bg-rose-500 active:bg-rose-700 disabled:opacity-50 rounded-lg font-outfit font-semibold shadow-lg shadow-rose-500/30 transition-all"
                 >
-                  Request Simulated TDX Quote
+                  Request TEE Quote
                 </button>
               </div>
             ) : (
               <div className="bg-slate-900/50 p-4 rounded-xl border border-emerald-500/30 space-y-2">
                 <p className="text-sm text-slate-300">
-                  Demo only: this quote comes from a mock provider and was not checked. A real
-                  client must verify it before sending anything sensitive.
+                  {teeQuote?.simulated
+                    ? 'This server has no TEE, so the quote is simulated.'
+                    : 'This quote comes from the server’s hardware.'}{' '}
+                  This page did not check it. A real client must verify it before sending anything
+                  sensitive.
                 </p>
-                <div className="bg-slate-950 p-3 rounded font-mono text-xs text-emerald-400 overflow-hidden text-ellipsis whitespace-nowrap">
-                  QUDD: {teeQuote?.quddBase64}
-                </div>
+                {teeQuote?.quotes.map((q: any) => (
+                  <div
+                    key={q.quoteType}
+                    className="bg-slate-950 p-3 rounded font-mono text-xs text-emerald-400 overflow-hidden text-ellipsis whitespace-nowrap"
+                  >
+                    {q.quoteType}: {q.rawBase64}
+                  </div>
+                ))}
               </div>
             )}
           </section>

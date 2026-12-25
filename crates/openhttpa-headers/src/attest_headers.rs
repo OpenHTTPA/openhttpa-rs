@@ -381,7 +381,7 @@ fn encode_token_list(values: &[impl std::fmt::Display]) -> HeaderValue {
 }
 
 /// Decode an RFC 8941 `List` of `Token` (or string) items into a `Vec<String>`.
-fn decode_token_list_strings(
+pub(crate) fn decode_token_list_strings(
     map: &HeaderMap,
     name: &HeaderName,
 ) -> Result<Vec<String>, HeaderError> {

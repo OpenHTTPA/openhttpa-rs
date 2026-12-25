@@ -54,7 +54,7 @@ Traditional Transport Layer Security (TLS) terminates at the network edge (e.g.,
 
 - **Cryptographic Protocol Adherence**: Strictly implements the Preflight, Attested Handshake (AtHS utilizing SIGMA-I), Attested Session Protocol (AtSP), and Ticket-based Resumption (TrR) state machines defined in the foundational specifications.
 - **Post-Quantum Cryptographic Readiness (NIST-Standardized Algorithms)**: Integrates hybrid X25519/ML-KEM-768 Key Encapsulation Mechanisms (KEM) and ML-DSA-65 post-quantum digital signatures (FIPS 203/204), complemented by SLH-DSA fallback vectors.
-- **FIPS 140-3 Capable Cryptography**: Employs the `aws-lc-rs` cryptographic provider (AWS Libcrypto for Rust). _Note: While the cryptographic algorithms are NIST-approved, formal CMVP certification for the module boundary is currently pending._
+- **FIPS Status**: `OpenHTTPA` is not FIPS 140-3 validated. AES-GCM, X25519, P-384 and random numbers come from the AWS-LC FIPS module. Hashes, key derivation, ML-KEM and ML-DSA do not. See the [details](docs/nist/OPENHTTPA-FIPS-Compliance-Capability.md).
 - **Agnostic Hardware Root of Trust**: Provides seamless, vendor-agnostic abstractions over prominent Trusted Execution Environments, including Intel SGX, Intel TDX, AMD SEV-SNP, AWS Nitro Enclaves, and ARM TrustZone.
 - **Composite Attestation Modalities**: Facilitates simultaneous, unified session attestation spanning heterogeneous compute architectures (e.g., verifying Intel TDX CPU integrity alongside NVIDIA Hopper GPU secure execution states).
 - **Transport Layer Independence**: Designed for agnostic multiplexing over HTTP/2 (`hyper`/`h2`), HTTP/3 (`quinn`/`h3`), and Remote Procedure Calls via gRPC (`tonic`).
@@ -69,15 +69,13 @@ Traditional Transport Layer Security (TLS) terminates at the network edge (e.g.,
 
 ## Formal Cryptographic Verification
 
-The `OpenHTTPA` protocol architecture has been subjected to exhaustive, machine-checked formal security audits utilizing industry-standard cryptographic verification frameworks.
+**ProVerif** proves these properties of the protocol model in `formal/handshake.pv`, against an attacker who controls the network:
 
-- **ProVerif Symbolic Modeling (`formal/handshake.pv`)**:
-  - **Cryptographic Secrecy**: Formally proved that all established session keys remain computationally confidential, even in the presence of an active, network-controlling Dolev-Yao adversary.
-  - **Injective Authentication**: Verified perfect injective agreement between the initiator and responder, cryptographically anchored by TEE hardware measurements and quotes.
-- **Tamarin Prover Temporal Analysis (`formal/handshake.spthy`)**:
-  - **Perfect Forward Secrecy (PFS)**: Mathematically validated that the catastrophic compromise of long-term enclave identity keys (e.g., Device Identity Keys) unequivocally does not result in the retroactive compromise of historical session traffic.
+- **Secrecy**: session data stays secret, even if the attacker records it now and has a quantum computer later.
+- **Authentication**: a client that accepts a session shares it with a server that produced valid evidence for it.
+- **Binding**: responses, streams, WebSockets and resumed requests can't be swapped, cut or replayed, and nobody can force a weaker cipher suite.
 
-Based on these formal models, the protocol is mathematically guaranteed to withstand sophisticated replay attacks, active transcript-mismatch manipulation, and cross-session mix-up vectors.
+This covers the model, not the code. A second model of the handshake, in **Tamarin**, confirms secrecy, forward secrecy and mutual authentication (see [`formal/TAMARIN.md`](formal/TAMARIN.md)).
 
 ## Repository layout
 
@@ -172,7 +170,7 @@ make formal-verify
 
 ## Formal Verification
 
-The `OpenHTTPA` protocol is formally verified for secrecy, authentication, and forward secrecy. We use **ProVerif** for symbolic analysis and **Tamarin Prover** for temporal properties.
+**ProVerif** covers the whole protocol. **Tamarin** covers the handshake a second time, independently.
 
 To reproduce the security proofs, ensure you have the provers installed and run:
 
@@ -196,12 +194,12 @@ Detailed reports and proofs are available in the [Formal Security Suite](#formal
 
 - **[NIST Technical Report (Security Analysis)](docs/nist/OPENHTTPA-NIST-Technical-Report.md)**: Foundational security analysis and Post-Quantum alignment.
 - **[NIST Security Guidelines (Operational SP)](docs/nist/OPENHTTPA-NIST-SP-Security-Guidelines.md)**: Operational best practices and TEE configuration.
-- **[FIPS 140-3 Compliance Capability Report](docs/nist/OPENHTTPA-FIPS-Compliance-Capability.md)**: Roadmap for federal cryptographic certification.
+- **[FIPS 140-3 Status](docs/nist/OPENHTTPA-FIPS-Compliance-Capability.md)**: Which algorithms run in a validated module, and which don't.
 
 ### Formal Security Suite
 
 - **[Formal Threat Model](docs/security/OPENHTTPA-Formal-Threat-Model.md)**: Detailed adversary modeling and attack tree analysis.
-- **[Formal Verification Report](docs/security/OPENHTTPA-Formal-Verification-Report.md)**: Mathematical proof results from ProVerif and Tamarin Prover.
+- **[Formal Verification Report](docs/security/OPENHTTPA-Formal-Verification-Report.md)**: ProVerif and Tamarin results.
 - **[Privacy Impact Assessment (PIA)](docs/security/OPENHTTPA-Privacy-Impact-Assessment.md)**: Privacy risk analysis following the NIST Privacy Framework.
 
 ### Protocol Extensions & Architectural Evaluations
@@ -210,7 +208,7 @@ Detailed reports and proofs are available in the [Formal Security Suite](#formal
 
 ### Future Strategic Roadmap
 
-- **FIPS 140-3 Certification Validation**: Completing formal NIST CMVP validation for the underlying `aws-lc-rs` cryptographic boundary.
+- **FIPS-validated cryptography throughout**: Moving the hashes, key derivation and post-quantum algorithms into a validated module. Today they are outside it.
 - **IETF RFC Publication**: Advancing `draft-openhttpa-protocol-02` through the Independent Submission stream toward an official Request for Comments (RFC).
 - **Expanded Hardware Support**: Extending native attestation providers to include upcoming confidential compute architectures (e.g., RISC-V Keystone).
 - **ZK proofs of TEE quotes**: Verify TEE quotes inside the ZK guest, so that a proof covers the hardware evidence.
