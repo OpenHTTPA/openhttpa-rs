@@ -1,5 +1,9 @@
 # ADR 002: ML-DSA Migration and FIPS Conflict
 
+> **Correction (2026-12-24):** this ADR says that ML-KEM and the core operations run inside the FIPS module.
+> They don't: ML-KEM comes from liboqs, and hashes and HKDF from RustCrypto. See the
+> [FIPS status](../nist/OPENHTTPA-FIPS-Compliance-Capability.md). The decision about ML-DSA stands.
+
 ## Status
 
 Proposed / Blocked
