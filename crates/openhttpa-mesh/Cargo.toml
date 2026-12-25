@@ -30,7 +30,6 @@ tokio        = { workspace = true }
 regorus      = "0.10"
 hex          = { workspace = true }
 postcard     = { workspace = true }
-sha2         = { workspace = true }
 
 
 [dev-dependencies]

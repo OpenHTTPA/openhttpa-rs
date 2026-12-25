@@ -18,7 +18,6 @@ use openhttpa_mesh::{AgentNode, AgentRegistry, RegoPolicyEngine, registry::Shard
 use openhttpa_proto::AttestQuote;
 use openhttpa_tee::mock::MockTeeProvider;
 use serde_json::json;
-use sha2::Digest;
 use std::sync::Arc;
 
 /// A simple mock verifier for the example.
@@ -122,52 +121,26 @@ impl openhttpa_transport::connection::AttestTransport for ExampleTransport {
                     zk_proof: None,
                 };
 
-                let mut hasher = sha2::Sha384::new();
-
-                // 1. Client Random
-                hasher.update((client_random.len() as u64).to_be_bytes());
-                hasher.update(client_random);
-
-                // 2. Client Challenge (48 bytes)
-                let mut challenge_bytes = [0u8; 48];
+                let mut challenge = [0u8; 48];
                 if let Some(ref c) = client_hdrs.challenge {
                     let len = c.len().min(48);
-                    challenge_bytes[..len].copy_from_slice(&c[..len]);
+                    challenge[..len].copy_from_slice(&c[..len]);
                 }
-                hasher.update((challenge_bytes.len() as u64).to_be_bytes());
-                hasher.update(challenge_bytes);
-
-                // 3. Client Key Share (ECDHE)
-                hasher.update((client_share.ecdhe_public.len() as u64).to_be_bytes());
-                hasher.update(&client_share.ecdhe_public);
-
-                // 4. Client Key Share (ML-KEM)
-                hasher.update((client_share.mlkem_public.len() as u64).to_be_bytes());
-                hasher.update(&client_share.mlkem_public);
-
-                // 5. Server Random
-                hasher.update((server_random.len() as u64).to_be_bytes());
-                hasher.update(server_random);
-
-                // 6. Server Key Share (ECDHE)
-                hasher.update((server_pub.ecdhe_public.len() as u64).to_be_bytes());
-                hasher.update(&server_pub.ecdhe_public);
-
-                // 7. Server Key Share (ML-KEM CT)
-                hasher.update((ct.len() as u64).to_be_bytes());
-                hasher.update(&ct);
-
-                // 8. Server Key Share (ML-KEM Public)
-                hasher.update((server_pub.mlkem_public.len() as u64).to_be_bytes());
-                hasher.update(&server_pub.mlkem_public);
-
-                // 9. Negotiated Cipher Suite (2 bytes)
-                hasher.update(resp_hdrs.cipher_suite.numeric_id().to_be_bytes());
-
-                // 10. Negotiated Protocol Version (1 byte)
-                hasher.update([resp_hdrs.version.numeric_id()]);
-
-                let transcript_hash: [u8; 48] = hasher.finalize().into();
+                let transcript_hash = openhttpa_headers::transcript::Transcript {
+                    client_random: &client_random,
+                    challenge: &challenge,
+                    client_ecdhe: &client_share.ecdhe_public,
+                    client_mlkem: &client_share.mlkem_public,
+                    server_random: &server_random,
+                    server_ecdhe: &server_pub.ecdhe_public,
+                    mlkem_ciphertext: &ct,
+                    server_mlkem: &server_pub.mlkem_public,
+                    suite: resp_hdrs.cipher_suite,
+                    version: resp_hdrs.version,
+                    offer: &openhttpa_headers::transcript::offer_hash_of_request(&req.headers)
+                        .unwrap(),
+                }
+                .hash();
 
                 let keys =
                     openhttpa_crypto::hkdf::SessionKeys::derive(ss.as_bytes(), &transcript_hash)
